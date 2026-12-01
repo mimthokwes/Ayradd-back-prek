@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const bcrypt = require('bcrypt');
 const { OAuth2Client } = require('google-auth-library');
 const { pool } = require('../../config/db');
 const {
@@ -7,6 +8,49 @@ const {
   verifyRefreshToken,
 } = require('../../config/jwt');
 const emailService = require('../../services/emailService');
+
+const BCRYPT_SALT_ROUNDS = 10;
+
+function isBcryptHash(value) {
+  return typeof value === 'string' && /^\$2[aby]\$\d{2}\$.{53}$/.test(value);
+}
+
+async function hashPassword(plainText) {
+  return bcrypt.hash(String(plainText), BCRYPT_SALT_ROUNDS);
+}
+
+async function verifyUserPassword(user, plainPassword) {
+  if (!user?.password || typeof plainPassword !== 'string') return false;
+
+  if (isBcryptHash(user.password)) {
+    return bcrypt.compare(plainPassword, user.password);
+  }
+
+  // Kompatibilitas akun lama yang masih plaintext: verifikasi lalu upgrade ke hash bcrypt
+  if (user.password === plainPassword) {
+    const upgradedHash = await hashPassword(plainPassword);
+    await pool.query('UPDATE users SET password = ? WHERE id = ?', [upgradedHash, user.id]);
+    user.password = upgradedHash;
+    return true;
+  }
+
+  return false;
+}
+
+// Migrasi otomatis password lama yang belum di-hash bcrypt di tabel users
+async function migratePlaintextPasswords() {
+  try {
+    const [rows] = await pool.query('SELECT id, password FROM users');
+    for (const row of rows) {
+      if (row.password && !isBcryptHash(row.password)) {
+        const hashed = await hashPassword(row.password);
+        await pool.query('UPDATE users SET password = ? WHERE id = ?', [hashed, row.id]);
+      }
+    }
+  } catch (err) {
+    // Abaikan jika DB belum connect saat startup
+  }
+}
 
 // Pastikan tabel otp_verifications siap digunakan di MariaDB
 async function initOtpTable() {
@@ -30,6 +74,7 @@ async function initOtpTable() {
   }
 }
 void initOtpTable();
+void migratePlaintextPasswords();
 
 /**
  * Controller: Login User & Generate JWT (Access + Refresh Token) dari MariaDB
@@ -45,8 +90,10 @@ async function login(req, res) {
       });
     }
 
+    const cleanEmail = email.trim().toLowerCase();
+
     // Ambil user dari database MariaDB
-    const [rows] = await pool.query('SELECT * FROM users WHERE email = ?', [email]);
+    const [rows] = await pool.query('SELECT * FROM users WHERE email = ?', [cleanEmail]);
 
     if (rows.length === 0) {
       return res.status(401).json({
@@ -57,8 +104,9 @@ async function login(req, res) {
 
     const user = rows[0];
 
-    // Cek kesesuaian password
-    if (user.password !== password) {
+    // Cek kesesuaian password menggunakan bcrypt
+    const isPasswordValid = await verifyUserPassword(user, password);
+    if (!isPasswordValid) {
       return res.status(401).json({
         success: false,
         message: 'Email atau password yang Anda masukkan salah!',
@@ -336,6 +384,7 @@ async function signupRequest(req, res) {
     }
 
     const cleanName = name.trim();
+    const hashedPassword = await hashPassword(password);
     const otpResult = await createAndSendApprovalOtp({
       applicantEmail: cleanEmail,
       applicantName: cleanName,
@@ -343,7 +392,7 @@ async function signupRequest(req, res) {
       emailType: 'approval_signup',
       targetPayload: {
         name: cleanName,
-        password,
+        password: hashedPassword,
         role: 'owner',
       },
     });
@@ -444,9 +493,12 @@ async function signupVerify(req, res) {
       user = existingUsers[0];
     } else {
       const cleanName = (userData.name || 'Admin').trim();
+      const finalPassword = isBcryptHash(userData.password)
+        ? userData.password
+        : await hashPassword(userData.password || crypto.randomBytes(24).toString('hex'));
       const [insertResult] = await pool.query(
         'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
-        [cleanName, cleanEmail, userData.password, userData.role || 'owner']
+        [cleanName, cleanEmail, finalPassword, userData.role || 'owner']
       );
       user = {
         id: insertResult.insertId,
@@ -645,8 +697,9 @@ async function resetPassword(req, res) {
     // Tandai OTP telah digunakan
     await pool.query('UPDATE otp_verifications SET is_used = TRUE WHERE id = ?', [rows[0].id]);
 
-    // Perbarui kata sandi di database users
-    await pool.query('UPDATE users SET password = ? WHERE email = ?', [newPassword, cleanEmail]);
+    // Hash dan perbarui kata sandi baru di database users
+    const hashedPassword = await hashPassword(newPassword);
+    await pool.query('UPDATE users SET password = ? WHERE email = ?', [hashedPassword, cleanEmail]);
 
     return res.status(200).json({
       success: true,
@@ -979,10 +1032,10 @@ async function googleLogin(req, res) {
 
     // Jika akun Google tersebut adalah Email Utama Owner sendiri pada DB baru, langsung daftarkan & login
     if (ownerEmail && cleanEmail === ownerEmail) {
-      const randomPass = `google_${crypto.randomBytes(24).toString('hex')}`;
+      const randomPassHash = await hashPassword(crypto.randomBytes(24).toString('hex'));
       const [insertResult] = await pool.query(
         'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
-        [cleanName, cleanEmail, randomPass, 'owner']
+        [cleanName, cleanEmail, randomPassHash, 'owner']
       );
 
       const newOwnerUser = {
@@ -1109,11 +1162,11 @@ async function googleVerifyOtp(req, res) {
     if (existingUsers.length > 0) {
       user = existingUsers[0];
     } else {
-      const randomPass = `google_${crypto.randomBytes(24).toString('hex')}`;
+      const randomPassHash = await hashPassword(crypto.randomBytes(24).toString('hex'));
       const cleanName = (targetData.name || cleanEmail.split('@')[0] || 'User Google').trim();
       const [insertResult] = await pool.query(
         'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
-        [cleanName, cleanEmail, randomPass, 'owner']
+        [cleanName, cleanEmail, randomPassHash, 'owner']
       );
       user = {
         id: insertResult.insertId,

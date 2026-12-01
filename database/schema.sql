@@ -79,9 +79,9 @@ CREATE TABLE IF NOT EXISTS transaction_items (
 -- SEED DATA AWAL (Data Dummy untuk Pengujian)
 -- ========================================================
 
--- Akun Login Web Admin
+-- Akun Login Web Admin (default password: admin123, sudah di-hash bcrypt)
 INSERT IGNORE INTO users (id, name, email, password, role) VALUES
-(1, 'Admin', 'admin@gmail.com', 'admin123', 'owner');
+(1, 'Admin', 'admin@gmail.com', '$2b$10$8RJxelWm9Iu/APPq6711IuP3Ajg4uOrEVtbxGQgO1X4HHSSp1GqZ2', 'owner');
 
 -- Daftar Staf Kasir POS (3 Kasir: Rian, Siti, Budi)
 INSERT IGNORE INTO kasir (id, cashier_code, name, role_title, shift, status_live, is_active) VALUES
