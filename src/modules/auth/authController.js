@@ -1,9 +1,35 @@
+const crypto = require('crypto');
+const { OAuth2Client } = require('google-auth-library');
 const { pool } = require('../../config/db');
 const {
   generateAccessToken,
   generateRefreshToken,
   verifyRefreshToken,
 } = require('../../config/jwt');
+const emailService = require('../../services/emailService');
+
+// Pastikan tabel otp_verifications siap digunakan di MariaDB
+async function initOtpTable() {
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS otp_verifications (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        email VARCHAR(100) NOT NULL,
+        otp_code VARCHAR(6) NOT NULL,
+        type VARCHAR(50) NOT NULL,
+        target_data TEXT NULL,
+        expires_at DATETIME NOT NULL,
+        is_used BOOLEAN DEFAULT FALSE,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_email_type (email, type),
+        INDEX idx_expires (expires_at)
+      )
+    `);
+  } catch (err) {
+    // Abaikan jika DB belum connect saat startup, query akan retry saat request masuk
+  }
+}
+void initOtpTable();
 
 /**
  * Controller: Login User & Generate JWT (Access + Refresh Token) dari MariaDB
@@ -160,9 +186,778 @@ async function logout(req, res) {
   });
 }
 
+/**
+ * Controller: Request OTP untuk Pendaftaran (Sign Up) Admin Baru
+ */
+async function signupRequest(req, res) {
+  try {
+    await initOtpTable();
+    const { name, email, password } = req.body;
+
+    if (!name || !email || !password) {
+      return res.status(400).json({
+        success: false,
+        message: 'Nama lengkap, email, dan kata sandi wajib diisi!',
+      });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!emailRegex.test(cleanEmail)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Format email tidak valid!',
+      });
+    }
+
+    if (password.length < 6) {
+      return res.status(400).json({
+        success: false,
+        message: 'Kata sandi minimal 6 karakter!',
+      });
+    }
+
+    // Periksa apakah email sudah terdaftar di tabel users
+    const [existing] = await pool.query('SELECT id FROM users WHERE email = ?', [cleanEmail]);
+    if (existing.length > 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Email sudah terdaftar sebagai Admin! Silakan gunakan email lain atau langsung login.',
+      });
+    }
+
+    // Cooldown 60 detik jika baru saja meminta OTP
+    const [recent] = await pool.query(
+      `SELECT id, created_at FROM otp_verifications 
+       WHERE email = ? AND type = 'signup' AND is_used = FALSE 
+       AND created_at > DATE_SUB(NOW(), INTERVAL 60 SECOND)
+       ORDER BY id DESC LIMIT 1`,
+      [cleanEmail]
+    );
+
+    if (recent.length > 0) {
+      return res.status(429).json({
+        success: false,
+        message: 'Kode OTP baru saja dikirim. Silakan tunggu 60 detik sebelum meminta kode baru.',
+      });
+    }
+
+    // Generate kode OTP 6 digit angka
+    const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
+
+    // Simpan data calon admin di target_data sementara
+    const targetData = JSON.stringify({
+      name: name.trim(),
+      password: password,
+      role: 'owner',
+    });
+
+    // Simpan ke database dengan kedaluwarsa 5 menit
+    await pool.query(
+      `INSERT INTO otp_verifications (email, otp_code, type, target_data, expires_at) 
+       VALUES (?, ?, 'signup', ?, DATE_ADD(NOW(), INTERVAL 5 MINUTE))`,
+      [cleanEmail, otpCode, targetData]
+    );
+
+    // Kirim email OTP
+    const mailResult = await emailService.sendOtpEmail(cleanEmail, otpCode, 'signup');
+
+    return res.status(200).json({
+      success: true,
+      message: mailResult.message,
+      data: {
+        email: cleanEmail,
+        simulated: mailResult.simulated,
+        devOtp: mailResult.otpForDev,
+      },
+    });
+  } catch (error) {
+    console.error('Error saat signup request:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Gagal memproses pendaftaran. Silakan coba lagi nanti.',
+    });
+  }
+}
+
+/**
+ * Controller: Verifikasi OTP dan Simpan Akun Admin Baru
+ */
+async function signupVerify(req, res) {
+  try {
+    await initOtpTable();
+    const { email, otpCode } = req.body;
+
+    if (!email || !otpCode) {
+      return res.status(400).json({
+        success: false,
+        message: 'Email dan 6 digit kode OTP wajib diisi!',
+      });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanOtp = otpCode.toString().trim();
+
+    // Cari kode OTP aktif yang belum kedaluwarsa
+    const [rows] = await pool.query(
+      `SELECT * FROM otp_verifications 
+       WHERE email = ? AND type = 'signup' AND is_used = FALSE AND expires_at > NOW()
+       ORDER BY id DESC LIMIT 1`,
+      [cleanEmail]
+    );
+
+    if (rows.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Kode OTP tidak valid atau telah kedaluwarsa (lebih dari 5 menit). Silakan minta kode baru.',
+      });
+    }
+
+    const record = rows[0];
+
+    if (record.otp_code !== cleanOtp) {
+      return res.status(400).json({
+        success: false,
+        message: 'Kode OTP yang Anda masukkan salah!',
+      });
+    }
+
+    // Tandai OTP telah digunakan
+    await pool.query('UPDATE otp_verifications SET is_used = TRUE WHERE id = ?', [record.id]);
+
+    // Parse data pendaftaran calon admin
+    let userData = { name: 'Admin Baru', password: '', role: 'owner' };
+    try {
+      userData = JSON.parse(record.target_data || '{}');
+    } catch (_) {}
+
+    // Simpan admin baru ke tabel users
+    const [insertResult] = await pool.query(
+      'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
+      [userData.name || 'Admin', cleanEmail, userData.password, userData.role || 'owner']
+    );
+
+    const newUserId = insertResult.insertId;
+
+    // Buat JWT Token
+    const tokenPayload = {
+      id: newUserId,
+      name: userData.name || 'Admin',
+      email: cleanEmail,
+      role: userData.role || 'owner',
+    };
+    const accessToken = generateAccessToken(tokenPayload);
+    const refreshToken = generateRefreshToken({ id: newUserId });
+
+    return res.status(201).json({
+      success: true,
+      message: 'Akun Admin berhasil didaftarkan dan diverifikasi!',
+      data: {
+        user: tokenPayload,
+        accessToken,
+        refreshToken,
+        tokenType: 'Bearer',
+      },
+    });
+  } catch (error) {
+    console.error('Error saat verifikasi signup:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Gagal memverifikasi pendaftaran.',
+    });
+  }
+}
+
+/**
+ * Controller: Request OTP Lupa Sandi Admin
+ */
+async function forgotPasswordRequest(req, res) {
+  try {
+    await initOtpTable();
+    const { email } = req.body;
+
+    if (!email) {
+      return res.status(400).json({
+        success: false,
+        message: 'Email wajib diisi!',
+      });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+
+    // Pastikan email terdaftar di tabel users
+    const [users] = await pool.query('SELECT id, name FROM users WHERE email = ?', [cleanEmail]);
+    if (users.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'Email tidak ditemukan di sistem Admin! Pastikan email Anda sudah terdaftar.',
+      });
+    }
+
+    // Cooldown 60 detik
+    const [recent] = await pool.query(
+      `SELECT id, created_at FROM otp_verifications 
+       WHERE email = ? AND type = 'forgot_password' AND is_used = FALSE 
+       AND created_at > DATE_SUB(NOW(), INTERVAL 60 SECOND)
+       ORDER BY id DESC LIMIT 1`,
+      [cleanEmail]
+    );
+
+    if (recent.length > 0) {
+      return res.status(429).json({
+        success: false,
+        message: 'Kode OTP baru saja dikirim. Silakan tunggu 60 detik sebelum meminta kode baru.',
+      });
+    }
+
+    // Generate kode OTP 6 digit
+    const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
+
+    // Simpan ke database dengan waktu berlaku 5 menit
+    await pool.query(
+      `INSERT INTO otp_verifications (email, otp_code, type, expires_at) 
+       VALUES (?, ?, 'forgot_password', DATE_ADD(NOW(), INTERVAL 5 MINUTE))`,
+      [cleanEmail, otpCode]
+    );
+
+    // Kirim email OTP
+    const mailResult = await emailService.sendOtpEmail(cleanEmail, otpCode, 'forgot_password');
+
+    return res.status(200).json({
+      success: true,
+      message: mailResult.message,
+      data: {
+        email: cleanEmail,
+        simulated: mailResult.simulated,
+        devOtp: mailResult.otpForDev,
+      },
+    });
+  } catch (error) {
+    console.error('Error saat forgot password request:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Gagal memproses permintaan reset kata sandi.',
+    });
+  }
+}
+
+/**
+ * Controller: Validasi Kode OTP Lupa Sandi
+ */
+async function forgotPasswordVerify(req, res) {
+  try {
+    await initOtpTable();
+    const { email, otpCode } = req.body;
+
+    if (!email || !otpCode) {
+      return res.status(400).json({
+        success: false,
+        message: 'Email dan kode OTP wajib diisi!',
+      });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanOtp = otpCode.toString().trim();
+
+    const [rows] = await pool.query(
+      `SELECT * FROM otp_verifications 
+       WHERE email = ? AND type = 'forgot_password' AND is_used = FALSE AND expires_at > NOW()
+       ORDER BY id DESC LIMIT 1`,
+      [cleanEmail]
+    );
+
+    if (rows.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Kode OTP tidak valid atau telah kedaluwarsa. Silakan minta kode baru.',
+      });
+    }
+
+    if (rows[0].otp_code !== cleanOtp) {
+      return res.status(400).json({
+        success: false,
+        message: 'Kode OTP yang Anda masukkan salah!',
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Kode OTP valid. Silakan buat kata sandi baru Anda.',
+    });
+  } catch (error) {
+    console.error('Error saat verifikasi OTP lupa sandi:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Terjadi kesalahan saat memverifikasi kode OTP.',
+    });
+  }
+}
+
+/**
+ * Controller: Reset Password Baru menggunakan OTP yang valid
+ */
+async function resetPassword(req, res) {
+  try {
+    await initOtpTable();
+    const { email, otpCode, newPassword } = req.body;
+
+    if (!email || !otpCode || !newPassword) {
+      return res.status(400).json({
+        success: false,
+        message: 'Email, kode OTP, dan kata sandi baru wajib diisi!',
+      });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanOtp = otpCode.toString().trim();
+
+    if (newPassword.length < 6) {
+      return res.status(400).json({
+        success: false,
+        message: 'Kata sandi baru minimal 6 karakter!',
+      });
+    }
+
+    // Cek OTP aktif
+    const [rows] = await pool.query(
+      `SELECT * FROM otp_verifications 
+       WHERE email = ? AND type = 'forgot_password' AND is_used = FALSE AND expires_at > NOW()
+       ORDER BY id DESC LIMIT 1`,
+      [cleanEmail]
+    );
+
+    if (rows.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Kode OTP tidak valid atau telah kedaluwarsa. Silakan ulangi proses lupa sandi.',
+      });
+    }
+
+    if (rows[0].otp_code !== cleanOtp) {
+      return res.status(400).json({
+        success: false,
+        message: 'Kode OTP yang Anda masukkan salah!',
+      });
+    }
+
+    // Tandai OTP telah digunakan
+    await pool.query('UPDATE otp_verifications SET is_used = TRUE WHERE id = ?', [rows[0].id]);
+
+    // Perbarui kata sandi di database users
+    await pool.query('UPDATE users SET password = ? WHERE email = ?', [newPassword, cleanEmail]);
+
+    return res.status(200).json({
+      success: true,
+      message: 'Kata sandi berhasil diperbarui! Silakan login dengan kata sandi baru Anda.',
+    });
+  } catch (error) {
+    console.error('Error saat reset password:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Gagal memperbarui kata sandi.',
+    });
+  }
+}
+
+/**
+ * Controller: Request OTP Passwordless (Continue with Email ala Vercel)
+ */
+async function emailOtpRequest(req, res) {
+  try {
+    await initOtpTable();
+    const { email } = req.body;
+
+    if (!email) {
+      return res.status(400).json({
+        success: false,
+        message: 'Email wajib diisi!',
+      });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!emailRegex.test(cleanEmail)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Format email tidak valid!',
+      });
+    }
+
+    // Cooldown 45 detik
+    const [recent] = await pool.query(
+      `SELECT id, created_at FROM otp_verifications 
+       WHERE email = ? AND type = 'passwordless' AND is_used = FALSE 
+       AND created_at > DATE_SUB(NOW(), INTERVAL 45 SECOND)
+       ORDER BY id DESC LIMIT 1`,
+      [cleanEmail]
+    );
+
+    if (recent.length > 0) {
+      return res.status(429).json({
+        success: false,
+        message: 'Kode OTP baru saja dikirim. Silakan tunggu sebentar sebelum meminta kode baru.',
+      });
+    }
+
+    // Generate 6 digit angka
+    const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
+
+    // Simpan ke database
+    await pool.query(
+      `INSERT INTO otp_verifications (email, otp_code, type, expires_at) 
+       VALUES (?, ?, 'passwordless', DATE_ADD(NOW(), INTERVAL 5 MINUTE))`,
+      [cleanEmail, otpCode]
+    );
+
+    // Kirim email
+    const mailResult = await emailService.sendOtpEmail(cleanEmail, otpCode, 'signup');
+
+    return res.status(200).json({
+      success: true,
+      message: `Kode verifikasi telah dikirimkan ke ${cleanEmail}.`,
+      data: {
+        email: cleanEmail,
+        simulated: mailResult.simulated,
+        devOtp: mailResult.otpForDev,
+      },
+    });
+  } catch (error) {
+    console.error('Error saat email OTP request:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Gagal mengirim kode verifikasi ke email.',
+    });
+  }
+}
+
+/**
+ * Controller: Verifikasi OTP Passwordless & Login Otomatis (Continue with Email)
+ */
+async function emailOtpVerify(req, res) {
+  try {
+    await initOtpTable();
+    const { email, otpCode } = req.body;
+
+    if (!email || !otpCode) {
+      return res.status(400).json({
+        success: false,
+        message: 'Email dan kode OTP wajib diisi!',
+      });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanOtp = otpCode.toString().trim();
+
+    // Cari kode OTP aktif
+    const [rows] = await pool.query(
+      `SELECT * FROM otp_verifications 
+       WHERE email = ? AND (type = 'passwordless' OR type = 'signup') AND is_used = FALSE AND expires_at > NOW()
+       ORDER BY id DESC LIMIT 1`,
+      [cleanEmail]
+    );
+
+    if (rows.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Kode OTP tidak valid atau telah kedaluwarsa. Silakan minta kode baru.',
+      });
+    }
+
+    if (rows[0].otp_code !== cleanOtp) {
+      return res.status(400).json({
+        success: false,
+        message: 'Kode OTP yang Anda masukkan salah!',
+      });
+    }
+
+    // Tandai OTP digunakan
+    await pool.query('UPDATE otp_verifications SET is_used = TRUE WHERE id = ?', [rows[0].id]);
+
+    // Cari apakah user sudah ada di database
+    let [users] = await pool.query('SELECT * FROM users WHERE email = ?', [cleanEmail]);
+    let user;
+
+    if (users.length > 0) {
+      user = users[0];
+    } else {
+      // Buat akun baru otomatis untuk user
+      const rawName = cleanEmail.split('@')[0];
+      const displayName = rawName.charAt(0).toUpperCase() + rawName.slice(1);
+      const randomPass = `pwd_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+
+      const [insertResult] = await pool.query(
+        'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
+        [displayName, cleanEmail, randomPass, 'owner']
+      );
+
+      user = {
+        id: insertResult.insertId,
+        name: displayName,
+        email: cleanEmail,
+        role: 'owner',
+      };
+    }
+
+    // Generate JWT Access & Refresh Token
+    const tokenPayload = {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+    };
+    const accessToken = generateAccessToken(tokenPayload);
+    const refreshToken = generateRefreshToken({ id: user.id });
+
+    return res.status(200).json({
+      success: true,
+      message: 'Login berhasil!',
+      data: {
+        user: tokenPayload,
+        accessToken,
+        refreshToken,
+        tokenType: 'Bearer',
+      },
+    });
+  } catch (error) {
+    console.error('Error saat verifikasi OTP passwordless:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Terjadi kesalahan saat verifikasi kode OTP.',
+    });
+  }
+}
+
+/**
+ * Helper: Ambil kredensial Google OAuth dari environment
+ */
+function getGoogleOAuthConfigValues() {
+  const clientId = (process.env.GOOGLE_CLIENT_ID || '').trim();
+  const clientSecret = (process.env.GOOGLE_CLIENT_SECRET || '').trim();
+  return { clientId, clientSecret };
+}
+
+/**
+ * Helper: Verifikasi Access Token Google via endpoint resmi tokeninfo & userinfo
+ */
+async function verifyGoogleAccessToken(clientId, accessToken) {
+  const tokenInfoRes = await fetch(
+    `https://www.googleapis.com/oauth2/v3/tokeninfo?access_token=${encodeURIComponent(accessToken)}`
+  );
+  if (!tokenInfoRes.ok) {
+    throw new Error('Token akses Google tidak valid atau kedaluwarsa.');
+  }
+
+  const tokenInfo = await tokenInfoRes.json();
+  const audience = tokenInfo.aud || tokenInfo.azp;
+  if (audience !== clientId) {
+    throw new Error('Token akses Google bukan untuk aplikasi PrekDuaDara.');
+  }
+
+  const userInfoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!userInfoRes.ok) {
+    throw new Error('Gagal mengambil profil pengguna dari Google.');
+  }
+
+  const profile = await userInfoRes.json();
+  return {
+    email: profile.email,
+    emailVerified: profile.email_verified === true || profile.email_verified === 'true',
+    name: profile.name,
+    picture: profile.picture || null,
+  };
+}
+
+/**
+ * Helper: Verifikasi Google ID Token JWT menggunakan google-auth-library
+ */
+async function verifyGoogleIdToken(clientId, idToken) {
+  const client = new OAuth2Client(clientId);
+  const ticket = await client.verifyIdToken({
+    idToken,
+    audience: clientId,
+  });
+  const payload = ticket.getPayload();
+  if (!payload) {
+    throw new Error('Payload ID token Google kosong.');
+  }
+
+  return {
+    email: payload.email,
+    emailVerified: payload.email_verified === true || payload.email_verified === 'true',
+    name: payload.name,
+    picture: payload.picture || null,
+  };
+}
+
+/**
+ * Controller: Konfigurasi publik Google OAuth untuk frontend (tanpa membocorkan secret)
+ */
+async function getGoogleConfig(req, res) {
+  const { clientId, clientSecret } = getGoogleOAuthConfigValues();
+  return res.status(200).json({
+    success: true,
+    data: {
+      configured: Boolean(clientId),
+      clientId,
+      mode: clientId && clientSecret ? 'code' : 'token',
+    },
+  });
+}
+
+/**
+ * Controller: Verifikasi token/code OAuth Google resmi dan buat sesi JWT Admin
+ */
+async function googleLogin(req, res) {
+  try {
+    const { code, redirectUri, credential, accessToken: googleAccessToken } = req.body;
+    const { clientId, clientSecret } = getGoogleOAuthConfigValues();
+
+    if (!clientId) {
+      return res.status(503).json({
+        success: false,
+        message: 'GOOGLE_CLIENT_ID belum dikonfigurasi di file .env backend.',
+      });
+    }
+
+    let googleProfile = null;
+
+    if (code) {
+      if (!clientSecret) {
+        return res.status(503).json({
+          success: false,
+          message: 'GOOGLE_CLIENT_SECRET belum dikonfigurasi di file .env backend untuk verifikasi authorization code.',
+        });
+      }
+
+      const oauthClient = new OAuth2Client(
+        clientId,
+        clientSecret,
+        redirectUri || 'postmessage'
+      );
+      const { tokens } = await oauthClient.getToken(code);
+
+      if (tokens.id_token) {
+        googleProfile = await verifyGoogleIdToken(clientId, tokens.id_token);
+      } else if (tokens.access_token) {
+        googleProfile = await verifyGoogleAccessToken(clientId, tokens.access_token);
+      } else {
+        return res.status(401).json({
+          success: false,
+          message: 'Google tidak mengembalikan token identitas yang valid.',
+        });
+      }
+    } else if (credential) {
+      googleProfile = await verifyGoogleIdToken(clientId, credential);
+    } else if (googleAccessToken) {
+      googleProfile = await verifyGoogleAccessToken(clientId, googleAccessToken);
+    } else {
+      return res.status(400).json({
+        success: false,
+        message: 'Token atau kode otorisasi Google wajib disertakan!',
+      });
+    }
+
+    if (!googleProfile?.email || !googleProfile.emailVerified) {
+      return res.status(401).json({
+        success: false,
+        message: 'Email Google tidak ditemukan atau belum terverifikasi.',
+      });
+    }
+
+    const cleanEmail = googleProfile.email.trim().toLowerCase();
+    const cleanName = (googleProfile.name || cleanEmail.split('@')[0] || 'User Google').trim();
+
+    // Cek apakah user sudah terdaftar di database
+    const [users] = await pool.query('SELECT * FROM users WHERE email = ?', [cleanEmail]);
+    let user;
+
+    if (users.length > 0) {
+      user = users[0];
+    } else {
+      // Otomatis daftarkan user Google baru dengan sandi acak kriptografis
+      const randomPass = `google_${crypto.randomBytes(24).toString('hex')}`;
+      const [insertResult] = await pool.query(
+        'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
+        [cleanName, cleanEmail, randomPass, 'owner']
+      );
+
+      user = {
+        id: insertResult.insertId,
+        name: cleanName,
+        email: cleanEmail,
+        role: 'owner',
+      };
+    }
+
+    // Generate JWT Token
+    const tokenPayload = {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      picture: googleProfile.picture || null,
+    };
+    const accessToken = generateAccessToken(tokenPayload);
+    const refreshToken = generateRefreshToken({ id: user.id });
+
+    return res.status(200).json({
+      success: true,
+      message: 'Login dengan akun Google berhasil!',
+      data: {
+        user: tokenPayload,
+        accessToken,
+        refreshToken,
+        tokenType: 'Bearer',
+      },
+    });
+  } catch (error) {
+    console.error('Error saat Google login:', error);
+    const oauthErr = error?.response?.data?.error || '';
+    const rawMsg = error?.response?.data?.error_description || error?.message || '';
+    const isOAuthReject =
+      oauthErr === 'invalid_client' ||
+      oauthErr === 'invalid_grant' ||
+      oauthErr === 'redirect_uri_mismatch' ||
+      rawMsg.includes('invalid_grant') ||
+      rawMsg.includes('redirect_uri_mismatch') ||
+      rawMsg.includes('Token') ||
+      rawMsg.includes('audience') ||
+      rawMsg.includes('Wrong number of segments');
+
+    if (isOAuthReject) {
+      let clientMsg = 'Autentikasi Google gagal atau sesi sudah kedaluwarsa. Silakan coba lagi.';
+      if (oauthErr === 'redirect_uri_mismatch' || rawMsg.includes('redirect_uri_mismatch')) {
+        clientMsg = 'Redirect URI tidak cocok dengan pengaturan Google Cloud Console.';
+      } else if (oauthErr === 'invalid_client') {
+        clientMsg = 'GOOGLE_CLIENT_ID atau GOOGLE_CLIENT_SECRET di backend .env tidak valid.';
+      }
+      return res.status(401).json({
+        success: false,
+        message: clientMsg,
+      });
+    }
+
+    return res.status(500).json({
+      success: false,
+      message: 'Gagal memproses autentikasi Google.',
+    });
+  }
+}
+
 module.exports = {
   login,
   refreshToken,
   getMe,
   logout,
+  signupRequest,
+  signupVerify,
+  forgotPasswordRequest,
+  forgotPasswordVerify,
+  resetPassword,
+  emailOtpRequest,
+  emailOtpVerify,
+  getGoogleConfig,
+  googleLogin,
 };

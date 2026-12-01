@@ -6,6 +6,23 @@ const authMiddleware = require('../middlewares/authMiddleware');
 // Endpoint Login (Public) -> Menghasilkan Access Token & Refresh Token
 router.post('/login', authController.login);
 
+// Endpoint Passwordless Email OTP (Continue with Email ala Vercel)
+router.post('/email-otp-request', authController.emailOtpRequest);
+router.post('/email-otp-verify', authController.emailOtpVerify);
+
+// Endpoint Google OAuth (Konfigurasi Publik & Verifikasi Token/Code)
+router.get('/google/config', authController.getGoogleConfig);
+router.post('/google', authController.googleLogin);
+
+// Endpoint Sign Up Admin Baru dengan Verifikasi OTP Gmail
+router.post('/signup-request', authController.signupRequest);
+router.post('/signup-verify', authController.signupVerify);
+
+// Endpoint Lupa Sandi Admin dengan Verifikasi OTP Gmail
+router.post('/forgot-password-request', authController.forgotPasswordRequest);
+router.post('/forgot-password-verify', authController.forgotPasswordVerify);
+router.post('/reset-password', authController.resetPassword);
+
 // Endpoint Refresh Token (Public) -> Memperbarui Access Token
 router.post('/refresh', authController.refreshToken);
 

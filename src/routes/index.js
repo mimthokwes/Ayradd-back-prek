@@ -18,8 +18,17 @@ router.use('/cashiers', cashierRoutes);
 router.use('/settings', settingsRoutes);
 router.use('/analytics', analyticsRoutes);
 
-// Alias untuk kompatibilitas /api/login langsung dari frontend sebelumnya
+// Alias untuk kompatibilitas /api/... langsung dari frontend
 const authController = require('../modules/auth/authController');
 router.post('/login', authController.login);
+router.post('/email-otp-request', authController.emailOtpRequest);
+router.post('/email-otp-verify', authController.emailOtpVerify);
+router.get('/google/config', authController.getGoogleConfig);
+router.post('/google', authController.googleLogin);
+router.post('/signup-request', authController.signupRequest);
+router.post('/signup-verify', authController.signupVerify);
+router.post('/forgot-password-request', authController.forgotPasswordRequest);
+router.post('/forgot-password-verify', authController.forgotPasswordVerify);
+router.post('/reset-password', authController.resetPassword);
 
 module.exports = router;
