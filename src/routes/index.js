@@ -25,6 +25,8 @@ router.post('/email-otp-request', authController.emailOtpRequest);
 router.post('/email-otp-verify', authController.emailOtpVerify);
 router.get('/google/config', authController.getGoogleConfig);
 router.post('/google', authController.googleLogin);
+router.post('/google/verify-otp', authController.googleVerifyOtp);
+router.post('/google/resend-otp', authController.googleResendOtp);
 router.post('/signup-request', authController.signupRequest);
 router.post('/signup-verify', authController.signupVerify);
 router.post('/forgot-password-request', authController.forgotPasswordRequest);

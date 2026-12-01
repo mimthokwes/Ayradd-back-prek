@@ -187,7 +187,116 @@ async function logout(req, res) {
 }
 
 /**
+ * Helper: Tentukan alamat Email Utama Owner penerima OTP persetujuan akses admin baru
+ */
+async function resolveOwnerApprovalEmail() {
+  const envOwner = (process.env.OWNER_APPROVAL_EMAIL || '').trim().toLowerCase();
+  if (envOwner) return envOwner;
+
+  const envEmailUser = (process.env.EMAIL_USER || '').trim().toLowerCase();
+  if (envEmailUser) return envEmailUser;
+
+  const [primaryOwners] = await pool.query(
+    `SELECT email FROM users WHERE role = 'owner' AND email != 'admin@gmail.com' ORDER BY id ASC LIMIT 1`
+  );
+  if (primaryOwners.length > 0 && primaryOwners[0].email) {
+    return primaryOwners[0].email.trim().toLowerCase();
+  }
+
+  const [fallbackOwners] = await pool.query(
+    `SELECT email FROM users WHERE role = 'owner' ORDER BY id ASC LIMIT 1`
+  );
+  if (fallbackOwners.length > 0 && fallbackOwners[0].email) {
+    return fallbackOwners[0].email.trim().toLowerCase();
+  }
+
+  return null;
+}
+
+/**
+ * Helper: Susun payload user + JWT Access/Refresh Token
+ */
+function buildAuthSessionResponse(user, picture = null) {
+  const tokenPayload = {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    role: user.role,
+    ...(picture ? { picture } : {}),
+  };
+  const accessToken = generateAccessToken(tokenPayload);
+  const refreshToken = generateRefreshToken({ id: user.id });
+
+  return {
+    user: tokenPayload,
+    accessToken,
+    refreshToken,
+    tokenType: 'Bearer',
+  };
+}
+
+/**
+ * Helper: Generate OTP 6 digit kriptografis, simpan ke DB, dan kirim ke Email Utama Owner
+ */
+async function createAndSendApprovalOtp({
+  applicantEmail,
+  applicantName,
+  otpType,
+  emailType,
+  targetPayload,
+}) {
+  const ownerEmail = await resolveOwnerApprovalEmail();
+  if (!ownerEmail) {
+    return {
+      ok: false,
+      status: 503,
+      message: 'Email Utama Owner belum dikonfigurasi di backend (.env OWNER_APPROVAL_EMAIL).',
+    };
+  }
+
+  const [recent] = await pool.query(
+    `SELECT id FROM otp_verifications
+     WHERE email = ? AND type = ? AND is_used = FALSE
+     AND created_at > DATE_SUB(NOW(), INTERVAL 60 SECOND)
+     ORDER BY id DESC LIMIT 1`,
+    [applicantEmail, otpType]
+  );
+
+  if (recent.length > 0) {
+    return {
+      ok: false,
+      status: 429,
+      message: 'Kode OTP persetujuan baru saja dikirim ke Admin. Silakan tunggu 60 detik sebelum meminta kode baru.',
+    };
+  }
+
+  await pool.query(
+    `UPDATE otp_verifications SET is_used = TRUE
+     WHERE email = ? AND type = ? AND is_used = FALSE`,
+    [applicantEmail, otpType]
+  );
+
+  const otpCode = crypto.randomInt(100000, 1000000).toString();
+  await pool.query(
+    `INSERT INTO otp_verifications (email, otp_code, type, target_data, expires_at)
+     VALUES (?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 5 MINUTE))`,
+    [applicantEmail, otpCode, otpType, JSON.stringify({ ...targetPayload, approverEmail: ownerEmail })]
+  );
+
+  const mailResult = await emailService.sendOtpEmail(ownerEmail, otpCode, emailType, {
+    applicantName,
+    applicantEmail,
+  });
+
+  return {
+    ok: true,
+    mailResult,
+  };
+}
+
+/**
  * Controller: Request OTP untuk Pendaftaran (Sign Up) Admin Baru
+ * OTP dikirim ke Email Utama Owner sebagai persetujuan.
  */
 async function signupRequest(req, res) {
   try {
@@ -226,49 +335,32 @@ async function signupRequest(req, res) {
       });
     }
 
-    // Cooldown 60 detik jika baru saja meminta OTP
-    const [recent] = await pool.query(
-      `SELECT id, created_at FROM otp_verifications 
-       WHERE email = ? AND type = 'signup' AND is_used = FALSE 
-       AND created_at > DATE_SUB(NOW(), INTERVAL 60 SECOND)
-       ORDER BY id DESC LIMIT 1`,
-      [cleanEmail]
-    );
+    const cleanName = name.trim();
+    const otpResult = await createAndSendApprovalOtp({
+      applicantEmail: cleanEmail,
+      applicantName: cleanName,
+      otpType: 'signup',
+      emailType: 'approval_signup',
+      targetPayload: {
+        name: cleanName,
+        password,
+        role: 'owner',
+      },
+    });
 
-    if (recent.length > 0) {
-      return res.status(429).json({
+    if (!otpResult.ok) {
+      return res.status(otpResult.status).json({
         success: false,
-        message: 'Kode OTP baru saja dikirim. Silakan tunggu 60 detik sebelum meminta kode baru.',
+        message: otpResult.message,
       });
     }
 
-    // Generate kode OTP 6 digit angka
-    const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
-
-    // Simpan data calon admin di target_data sementara
-    const targetData = JSON.stringify({
-      name: name.trim(),
-      password: password,
-      role: 'owner',
-    });
-
-    // Simpan ke database dengan kedaluwarsa 5 menit
-    await pool.query(
-      `INSERT INTO otp_verifications (email, otp_code, type, target_data, expires_at) 
-       VALUES (?, ?, 'signup', ?, DATE_ADD(NOW(), INTERVAL 5 MINUTE))`,
-      [cleanEmail, otpCode, targetData]
-    );
-
-    // Kirim email OTP
-    const mailResult = await emailService.sendOtpEmail(cleanEmail, otpCode, 'signup');
-
     return res.status(200).json({
       success: true,
-      message: mailResult.message,
+      message: 'Permintaan pendaftaran diproses. Masukkan 6 digit kode OTP persetujuan yang dikirimkan ke Admin.',
       data: {
         email: cleanEmail,
-        simulated: mailResult.simulated,
-        devOtp: mailResult.otpForDev,
+        simulated: otpResult.mailResult.simulated,
       },
     });
   } catch (error) {
@@ -278,6 +370,44 @@ async function signupRequest(req, res) {
       message: 'Gagal memproses pendaftaran. Silakan coba lagi nanti.',
     });
   }
+}
+
+/**
+ * Helper: Cari & validasi OTP persetujuan aktif dari tabel otp_verifications
+ */
+async function consumeApprovalOtpRecord(cleanEmail, cleanOtp, otpType) {
+  const [rows] = await pool.query(
+    `SELECT * FROM otp_verifications
+     WHERE email = ? AND type = ? AND is_used = FALSE AND expires_at > NOW()
+     ORDER BY id DESC LIMIT 1`,
+    [cleanEmail, otpType]
+  );
+
+  if (rows.length === 0) {
+    return {
+      ok: false,
+      status: 400,
+      message: 'Kode OTP tidak valid atau telah kedaluwarsa (lebih dari 5 menit). Silakan minta kode baru.',
+    };
+  }
+
+  const record = rows[0];
+  if (record.otp_code !== cleanOtp) {
+    return {
+      ok: false,
+      status: 400,
+      message: 'Kode OTP persetujuan yang Anda masukkan salah!',
+    };
+  }
+
+  await pool.query('UPDATE otp_verifications SET is_used = TRUE WHERE id = ?', [record.id]);
+
+  let targetData = {};
+  try {
+    targetData = JSON.parse(record.target_data || '{}');
+  } catch (_) {}
+
+  return { ok: true, targetData };
 }
 
 /**
@@ -298,66 +428,38 @@ async function signupVerify(req, res) {
     const cleanEmail = email.trim().toLowerCase();
     const cleanOtp = otpCode.toString().trim();
 
-    // Cari kode OTP aktif yang belum kedaluwarsa
-    const [rows] = await pool.query(
-      `SELECT * FROM otp_verifications 
-       WHERE email = ? AND type = 'signup' AND is_used = FALSE AND expires_at > NOW()
-       ORDER BY id DESC LIMIT 1`,
-      [cleanEmail]
-    );
-
-    if (rows.length === 0) {
-      return res.status(400).json({
+    const otpCheck = await consumeApprovalOtpRecord(cleanEmail, cleanOtp, 'signup');
+    if (!otpCheck.ok) {
+      return res.status(otpCheck.status).json({
         success: false,
-        message: 'Kode OTP tidak valid atau telah kedaluwarsa (lebih dari 5 menit). Silakan minta kode baru.',
+        message: otpCheck.message,
       });
     }
 
-    const record = rows[0];
+    const userData = otpCheck.targetData;
+    const [existingUsers] = await pool.query('SELECT * FROM users WHERE email = ?', [cleanEmail]);
+    let user;
 
-    if (record.otp_code !== cleanOtp) {
-      return res.status(400).json({
-        success: false,
-        message: 'Kode OTP yang Anda masukkan salah!',
-      });
+    if (existingUsers.length > 0) {
+      user = existingUsers[0];
+    } else {
+      const cleanName = (userData.name || 'Admin').trim();
+      const [insertResult] = await pool.query(
+        'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
+        [cleanName, cleanEmail, userData.password, userData.role || 'owner']
+      );
+      user = {
+        id: insertResult.insertId,
+        name: cleanName,
+        email: cleanEmail,
+        role: userData.role || 'owner',
+      };
     }
-
-    // Tandai OTP telah digunakan
-    await pool.query('UPDATE otp_verifications SET is_used = TRUE WHERE id = ?', [record.id]);
-
-    // Parse data pendaftaran calon admin
-    let userData = { name: 'Admin Baru', password: '', role: 'owner' };
-    try {
-      userData = JSON.parse(record.target_data || '{}');
-    } catch (_) {}
-
-    // Simpan admin baru ke tabel users
-    const [insertResult] = await pool.query(
-      'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
-      [userData.name || 'Admin', cleanEmail, userData.password, userData.role || 'owner']
-    );
-
-    const newUserId = insertResult.insertId;
-
-    // Buat JWT Token
-    const tokenPayload = {
-      id: newUserId,
-      name: userData.name || 'Admin',
-      email: cleanEmail,
-      role: userData.role || 'owner',
-    };
-    const accessToken = generateAccessToken(tokenPayload);
-    const refreshToken = generateRefreshToken({ id: newUserId });
 
     return res.status(201).json({
       success: true,
-      message: 'Akun Admin berhasil didaftarkan dan diverifikasi!',
-      data: {
-        user: tokenPayload,
-        accessToken,
-        refreshToken,
-        tokenType: 'Bearer',
-      },
+      message: 'Akun Admin berhasil disetujui dan diverifikasi!',
+      data: buildAuthSessionResponse(user),
     });
   } catch (error) {
     console.error('Error saat verifikasi signup:', error);
@@ -583,6 +685,15 @@ async function emailOtpRequest(req, res) {
       });
     }
 
+    // Hanya izinkan email yang sudah terdaftar di tabel users
+    const [existingUsers] = await pool.query('SELECT id FROM users WHERE email = ?', [cleanEmail]);
+    if (existingUsers.length === 0) {
+      return res.status(403).json({
+        success: false,
+        message: 'Email belum terdaftar sebagai Admin. Silakan daftar melalui persetujuan Email Utama.',
+      });
+    }
+
     // Cooldown 45 detik
     const [recent] = await pool.query(
       `SELECT id, created_at FROM otp_verifications 
@@ -648,10 +759,10 @@ async function emailOtpVerify(req, res) {
     const cleanEmail = email.trim().toLowerCase();
     const cleanOtp = otpCode.toString().trim();
 
-    // Cari kode OTP aktif
+    // Cari kode OTP aktif (khusus passwordless, tidak boleh mencampur tipe signup)
     const [rows] = await pool.query(
       `SELECT * FROM otp_verifications 
-       WHERE email = ? AND (type = 'passwordless' OR type = 'signup') AND is_used = FALSE AND expires_at > NOW()
+       WHERE email = ? AND type = 'passwordless' AND is_used = FALSE AND expires_at > NOW()
        ORDER BY id DESC LIMIT 1`,
       [cleanEmail]
     );
@@ -673,30 +784,15 @@ async function emailOtpVerify(req, res) {
     // Tandai OTP digunakan
     await pool.query('UPDATE otp_verifications SET is_used = TRUE WHERE id = ?', [rows[0].id]);
 
-    // Cari apakah user sudah ada di database
-    let [users] = await pool.query('SELECT * FROM users WHERE email = ?', [cleanEmail]);
-    let user;
-
-    if (users.length > 0) {
-      user = users[0];
-    } else {
-      // Buat akun baru otomatis untuk user
-      const rawName = cleanEmail.split('@')[0];
-      const displayName = rawName.charAt(0).toUpperCase() + rawName.slice(1);
-      const randomPass = `pwd_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
-
-      const [insertResult] = await pool.query(
-        'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
-        [displayName, cleanEmail, randomPass, 'owner']
-      );
-
-      user = {
-        id: insertResult.insertId,
-        name: displayName,
-        email: cleanEmail,
-        role: 'owner',
-      };
+    // Hanya izinkan akun yang sudah terdaftar
+    const [users] = await pool.query('SELECT * FROM users WHERE email = ?', [cleanEmail]);
+    if (users.length === 0) {
+      return res.status(403).json({
+        success: false,
+        message: 'Akun belum terdaftar sebagai Admin. Silakan daftar melalui persetujuan Email Utama.',
+      });
     }
+    const user = users[0];
 
     // Generate JWT Access & Refresh Token
     const tokenPayload = {
@@ -871,45 +967,79 @@ async function googleLogin(req, res) {
 
     // Cek apakah user sudah terdaftar di database
     const [users] = await pool.query('SELECT * FROM users WHERE email = ?', [cleanEmail]);
-    let user;
+    const ownerEmail = await resolveOwnerApprovalEmail();
 
     if (users.length > 0) {
-      user = users[0];
-    } else {
-      // Otomatis daftarkan user Google baru dengan sandi acak kriptografis
+      return res.status(200).json({
+        success: true,
+        message: 'Login dengan akun Google berhasil!',
+        data: buildAuthSessionResponse(users[0], googleProfile.picture || null),
+      });
+    }
+
+    // Jika akun Google tersebut adalah Email Utama Owner sendiri pada DB baru, langsung daftarkan & login
+    if (ownerEmail && cleanEmail === ownerEmail) {
       const randomPass = `google_${crypto.randomBytes(24).toString('hex')}`;
       const [insertResult] = await pool.query(
         'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
         [cleanName, cleanEmail, randomPass, 'owner']
       );
 
-      user = {
+      const newOwnerUser = {
         id: insertResult.insertId,
         name: cleanName,
         email: cleanEmail,
         role: 'owner',
       };
+
+      return res.status(200).json({
+        success: true,
+        message: 'Login dengan akun Google Owner berhasil!',
+        data: buildAuthSessionResponse(newOwnerUser, googleProfile.picture || null),
+      });
     }
 
-    // Generate JWT Token
-    const tokenPayload = {
-      id: user.id,
-      name: user.name,
-      email: user.email,
-      role: user.role,
-      picture: googleProfile.picture || null,
-    };
-    const accessToken = generateAccessToken(tokenPayload);
-    const refreshToken = generateRefreshToken({ id: user.id });
+    // Akun Google baru (belum ada di tabel users) -> wajib OTP persetujuan ke Email Utama Owner
+    await initOtpTable();
+    const otpResult = await createAndSendApprovalOtp({
+      applicantEmail: cleanEmail,
+      applicantName: cleanName,
+      otpType: 'google_approval',
+      emailType: 'approval_google',
+      targetPayload: {
+        name: cleanName,
+        picture: googleProfile.picture || null,
+        role: 'owner',
+      },
+    });
+
+    if (!otpResult.ok && otpResult.status === 429) {
+      return res.status(200).json({
+        success: true,
+        requiresApprovalOtp: true,
+        message: 'Akun Google belum terdaftar. Masukkan 6 digit kode OTP persetujuan dari Admin.',
+        data: {
+          pendingEmail: cleanEmail,
+          pendingName: cleanName,
+        },
+      });
+    }
+
+    if (!otpResult.ok) {
+      return res.status(otpResult.status).json({
+        success: false,
+        message: otpResult.message,
+      });
+    }
 
     return res.status(200).json({
       success: true,
-      message: 'Login dengan akun Google berhasil!',
+      requiresApprovalOtp: true,
+      message: 'Kode OTP persetujuan telah dikirimkan ke Admin. Silakan minta kode 6 digit kepada Admin untuk masuk.',
       data: {
-        user: tokenPayload,
-        accessToken,
-        refreshToken,
-        tokenType: 'Bearer',
+        pendingEmail: cleanEmail,
+        pendingName: cleanName,
+        simulated: otpResult.mailResult.simulated,
       },
     });
   } catch (error) {
@@ -946,6 +1076,148 @@ async function googleLogin(req, res) {
   }
 }
 
+/**
+ * Controller: Verifikasi OTP Persetujuan Owner untuk Akun Google Baru
+ */
+async function googleVerifyOtp(req, res) {
+  try {
+    await initOtpTable();
+    const { email, otpCode } = req.body;
+
+    if (!email || !otpCode) {
+      return res.status(400).json({
+        success: false,
+        message: 'Email dan 6 digit kode OTP wajib diisi!',
+      });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanOtp = otpCode.toString().trim();
+
+    const otpCheck = await consumeApprovalOtpRecord(cleanEmail, cleanOtp, 'google_approval');
+    if (!otpCheck.ok) {
+      return res.status(otpCheck.status).json({
+        success: false,
+        message: otpCheck.message,
+      });
+    }
+
+    const targetData = otpCheck.targetData;
+    const [existingUsers] = await pool.query('SELECT * FROM users WHERE email = ?', [cleanEmail]);
+    let user;
+
+    if (existingUsers.length > 0) {
+      user = existingUsers[0];
+    } else {
+      const randomPass = `google_${crypto.randomBytes(24).toString('hex')}`;
+      const cleanName = (targetData.name || cleanEmail.split('@')[0] || 'User Google').trim();
+      const [insertResult] = await pool.query(
+        'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
+        [cleanName, cleanEmail, randomPass, 'owner']
+      );
+      user = {
+        id: insertResult.insertId,
+        name: cleanName,
+        email: cleanEmail,
+        role: 'owner',
+      };
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Akses disetujui! Login dengan akun Google berhasil.',
+      data: buildAuthSessionResponse(user, targetData.picture || null),
+    });
+  } catch (error) {
+    console.error('Error saat verifikasi OTP Google approval:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Gagal memverifikasi kode OTP persetujuan Google.',
+    });
+  }
+}
+
+/**
+ * Controller: Kirim Ulang OTP Persetujuan Owner untuk Akun Google yang Sedang Tertunda
+ */
+async function googleResendOtp(req, res) {
+  try {
+    await initOtpTable();
+    const { email } = req.body;
+
+    if (!email) {
+      return res.status(400).json({
+        success: false,
+        message: 'Email Google wajib disertakan!',
+      });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+
+    const [existingUsers] = await pool.query('SELECT id FROM users WHERE email = ?', [cleanEmail]);
+    if (existingUsers.length > 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Akun Google ini sudah terdaftar. Silakan login ulang dengan Google.',
+      });
+    }
+
+    const [pendingRows] = await pool.query(
+      `SELECT target_data FROM otp_verifications
+       WHERE email = ? AND type = 'google_approval'
+       AND created_at > DATE_SUB(NOW(), INTERVAL 30 MINUTE)
+       ORDER BY id DESC LIMIT 1`,
+      [cleanEmail]
+    );
+
+    if (pendingRows.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Sesi login Google Anda sudah habis. Silakan tekan Continue with Google kembali.',
+      });
+    }
+
+    let targetData = { name: cleanEmail.split('@')[0], picture: null, role: 'owner' };
+    try {
+      targetData = { ...targetData, ...JSON.parse(pendingRows[0].target_data || '{}') };
+    } catch (_) {}
+
+    const otpResult = await createAndSendApprovalOtp({
+      applicantEmail: cleanEmail,
+      applicantName: targetData.name,
+      otpType: 'google_approval',
+      emailType: 'approval_google',
+      targetPayload: {
+        name: targetData.name,
+        picture: targetData.picture || null,
+        role: 'owner',
+      },
+    });
+
+    if (!otpResult.ok) {
+      return res.status(otpResult.status).json({
+        success: false,
+        message: otpResult.message,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Kode OTP persetujuan baru telah dikirimkan ke Admin.',
+      data: {
+        pendingEmail: cleanEmail,
+        simulated: otpResult.mailResult.simulated,
+      },
+    });
+  } catch (error) {
+    console.error('Error saat kirim ulang OTP Google approval:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Gagal mengirim ulang kode OTP persetujuan.',
+    });
+  }
+}
+
 module.exports = {
   login,
   refreshToken,
@@ -960,4 +1232,6 @@ module.exports = {
   emailOtpVerify,
   getGoogleConfig,
   googleLogin,
+  googleVerifyOtp,
+  googleResendOtp,
 };

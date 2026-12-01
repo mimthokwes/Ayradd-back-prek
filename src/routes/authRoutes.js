@@ -10,9 +10,11 @@ router.post('/login', authController.login);
 router.post('/email-otp-request', authController.emailOtpRequest);
 router.post('/email-otp-verify', authController.emailOtpVerify);
 
-// Endpoint Google OAuth (Konfigurasi Publik & Verifikasi Token/Code)
+// Endpoint Google OAuth (Konfigurasi Publik & Verifikasi Token/Code + OTP Persetujuan Owner)
 router.get('/google/config', authController.getGoogleConfig);
 router.post('/google', authController.googleLogin);
+router.post('/google/verify-otp', authController.googleVerifyOtp);
+router.post('/google/resend-otp', authController.googleResendOtp);
 
 // Endpoint Sign Up Admin Baru dengan Verifikasi OTP Gmail
 router.post('/signup-request', authController.signupRequest);
