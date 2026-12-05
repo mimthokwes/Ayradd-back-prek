@@ -19,8 +19,8 @@ async function ensureSettingsTable() {
       jam_tutup_weekend VARCHAR(20) DEFAULT '23:00 WIB',
       auto_close_kasir BOOLEAN DEFAULT FALSE,
       istirahat_sore BOOLEAN DEFAULT FALSE,
-      pajak_persen VARCHAR(10) DEFAULT '10',
-      pajak_tipe VARCHAR(20) DEFAULT 'akhir',
+      pajak_persen VARCHAR(10) DEFAULT '0',
+      pajak_tipe VARCHAR(20) DEFAULT 'termasuk',
       biaya_kemasan VARCHAR(20) DEFAULT '2.000',
       aturan_pembulatan VARCHAR(100) DEFAULT 'Kelipatan Rp 500 terdekat',
       cetak_logo BOOLEAN DEFAULT TRUE,
@@ -51,7 +51,7 @@ async function ensureSettingsTable() {
         1, 'Ayam Geprek PrekDuaDara - Cabang', 'Spesial Ayam Geprek Cobek & Sambal Uleg Asli',
         'samping gerbang um/matos', '0812*********', 'halo.cabang@prekduadara.id', '9120003491824',
         '09:30 WIB', '22:00 WIB', '09:00 WIB', '23:00 WIB',
-        FALSE, FALSE, '10', 'akhir', '2.000', 'Kelipatan Rp 500 terdekat',
+        FALSE, FALSE, '0', 'termasuk', '2.000', 'Kelipatan Rp 500 terdekat',
         TRUE, TRUE, TRUE, TRUE, 'Matur nuwun sampun mampir! Pedasnya bikin nagih. Follow IG @prekduadara.id', TRUE,
         TRUE, TRUE, TRUE, TRUE
       )
@@ -77,8 +77,13 @@ function formatSettings(row) {
     jamTutupWeekend: row.jam_tutup_weekend || '23:00 WIB',
     autoCloseKasir: Boolean(row.auto_close_kasir),
     istirahatSore: Boolean(row.istirahat_sore),
-    pajakPersen: String(row.pajak_persen || '10'),
-    pajakTipe: (row.pajak_tipe === 'termasuk' ? 'termasuk' : 'akhir'),
+    pajakPersen:
+      row.pajak_persen !== undefined &&
+      row.pajak_persen !== null &&
+      String(row.pajak_persen).trim() !== ''
+        ? String(row.pajak_persen)
+        : '0',
+    pajakTipe: row.pajak_tipe === 'akhir' ? 'akhir' : 'termasuk',
     biayaKemasan: String(row.biaya_kemasan || '2.000'),
     aturanPembulatan: row.aturan_pembulatan || 'Kelipatan Rp 500 terdekat',
     cetakLogo: Boolean(row.cetak_logo),
@@ -175,8 +180,18 @@ async function updateSettings(req, res) {
       body.jamTutupWeekend !== undefined ? body.jamTutupWeekend : null,
       body.autoCloseKasir !== undefined ? body.autoCloseKasir : null,
       body.istirahatSore !== undefined ? body.istirahatSore : null,
-      body.pajakPersen !== undefined ? body.pajakPersen : null,
-      body.pajakTipe !== undefined ? body.pajakTipe : null,
+      (() => {
+        const rawPajak = body.pajakPersen !== undefined ? body.pajakPersen : body.pajak_persen;
+        if (rawPajak === undefined) return null;
+        if (rawPajak === null || String(rawPajak).trim() === '') return '0';
+        return String(rawPajak).trim();
+      })(),
+      (() => {
+        const rawTipe = body.pajakTipe !== undefined ? body.pajakTipe : body.pajak_tipe;
+        if (rawTipe === undefined) return null;
+        if (rawTipe === null || String(rawTipe).trim() === '') return 'termasuk';
+        return String(rawTipe).trim();
+      })(),
       body.biayaKemasan !== undefined ? body.biayaKemasan : null,
       body.aturanPembulatan !== undefined ? body.aturanPembulatan : null,
       body.cetakLogo !== undefined ? body.cetakLogo : null,

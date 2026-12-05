@@ -29,7 +29,215 @@ async function testDbConnection() {
   }
 }
 
+/**
+ * Helper: Tambahkan kolom ke tabel jika belum ada (idempotent, aman untuk data lama)
+ */
+async function ensureColumn(tableName, columnName, alterSql) {
+  const [cols] = await pool.query(`SHOW COLUMNS FROM \`${tableName}\` LIKE ?`, [columnName]);
+  if (cols.length === 0) {
+    await pool.query(alterSql);
+    console.log(`   ➕ Kolom '${tableName}.${columnName}' ditambahkan.`);
+  }
+}
+
+/**
+ * Auto-migration ringan saat startup: pastikan semua tabel & kolom terbaru tersedia
+ */
+async function runAutoMigrations() {
+  try {
+    // 1. Pastikan seluruh tabel dari database/schema.sql tersedia
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS users (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        name VARCHAR(100) NOT NULL,
+        email VARCHAR(100) NOT NULL UNIQUE,
+        password VARCHAR(255) NOT NULL,
+        role ENUM('owner', 'manager') DEFAULT 'owner',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS kasir (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        cashier_code VARCHAR(20) NOT NULL UNIQUE,
+        name VARCHAR(100) NOT NULL,
+        role_title VARCHAR(50) DEFAULT 'Kasir',
+        shift VARCHAR(50) DEFAULT 'Shift Pagi (08:00 - 12:00)',
+        status_live ENUM('Aktif Melayani', 'Standby / Rehat', 'Selesai Shift / Off') DEFAULT 'Aktif Melayani',
+        is_active BOOLEAN DEFAULT TRUE,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS products (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        name VARCHAR(150) NOT NULL,
+        description VARCHAR(255) DEFAULT '',
+        price INT NOT NULL,
+        category VARCHAR(50) DEFAULT 'Paket Menu',
+        image VARCHAR(255) DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS stocks (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        name VARCHAR(150) NOT NULL,
+        stock DECIMAL(10,2) NOT NULL DEFAULT 0,
+        unit VARCHAR(20) NOT NULL,
+        min_stock DECIMAL(10,2) NOT NULL DEFAULT 0,
+        status ENUM('Aman', 'Menipis', 'Kritis') DEFAULT 'Aman',
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+      )
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS transactions (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        trx_code VARCHAR(50) NOT NULL UNIQUE,
+        time VARCHAR(10) NOT NULL,
+        cashier VARCHAR(100) NOT NULL,
+        order_type VARCHAR(20) NOT NULL DEFAULT 'dine_in',
+        subtotal INT NOT NULL DEFAULT 0,
+        packaging_fee INT NOT NULL DEFAULT 0,
+        rounding_amount INT NOT NULL DEFAULT 0,
+        total INT NOT NULL,
+        cash_received INT DEFAULT NULL,
+        change_amount INT DEFAULT NULL,
+        payment_method VARCHAR(50) NOT NULL,
+        notes TEXT DEFAULT NULL,
+        status VARCHAR(50) DEFAULT 'Selesai',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS transaction_items (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        transaction_id INT NOT NULL,
+        product_name VARCHAR(150) NOT NULL,
+        sambal VARCHAR(50) DEFAULT NULL,
+        price INT NOT NULL,
+        quantity INT NOT NULL,
+        subtotal INT NOT NULL,
+        FOREIGN KEY (transaction_id) REFERENCES transactions(id) ON DELETE CASCADE
+      )
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS store_settings (
+        id INT PRIMARY KEY DEFAULT 1,
+        nama_warung VARCHAR(255) DEFAULT 'Ayam Geprek PrekDuaDara - Cabang',
+        slogan VARCHAR(255) DEFAULT 'Spesial Ayam Geprek Cobek & Sambal Uleg Asli',
+        alamat TEXT,
+        whatsapp VARCHAR(50) DEFAULT '0812*********',
+        email_resto VARCHAR(100) DEFAULT 'halo.cabang@prekduadara.id',
+        nib VARCHAR(50) DEFAULT '9120003491824',
+        jam_buka_weekday VARCHAR(20) DEFAULT '09:30 WIB',
+        jam_tutup_weekday VARCHAR(20) DEFAULT '22:00 WIB',
+        jam_buka_weekend VARCHAR(20) DEFAULT '09:00 WIB',
+        jam_tutup_weekend VARCHAR(20) DEFAULT '23:00 WIB',
+        auto_close_kasir BOOLEAN DEFAULT FALSE,
+        istirahat_sore BOOLEAN DEFAULT FALSE,
+        pajak_persen VARCHAR(10) DEFAULT '0',
+        pajak_tipe VARCHAR(20) DEFAULT 'termasuk',
+        biaya_kemasan VARCHAR(20) DEFAULT '2.000',
+        aturan_pembulatan VARCHAR(100) DEFAULT 'Kelipatan Rp 500 terdekat',
+        cetak_logo BOOLEAN DEFAULT TRUE,
+        cetak_alamat BOOLEAN DEFAULT TRUE,
+        nomor_antrian_besar BOOLEAN DEFAULT TRUE,
+        kode_qris_dinamis BOOLEAN DEFAULT TRUE,
+        pesan_footer TEXT,
+        auto_print_lunas BOOLEAN DEFAULT TRUE,
+        channel_tunai BOOLEAN DEFAULT TRUE,
+        channel_qris BOOLEAN DEFAULT TRUE,
+        channel_edc BOOLEAN DEFAULT TRUE,
+        channel_ojol BOOLEAN DEFAULT TRUE,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+      )
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS market_trend_settings (
+        id INT PRIMARY KEY DEFAULT 1,
+        active_trend VARCHAR(50) DEFAULT 'auto',
+        auto_detect_cycle BOOLEAN DEFAULT TRUE,
+        target_safe_days INT DEFAULT 4,
+        notes VARCHAR(255) DEFAULT '',
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+      )
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS otp_verifications (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        email VARCHAR(100) NOT NULL,
+        otp_code VARCHAR(6) NOT NULL,
+        type VARCHAR(50) NOT NULL,
+        target_data TEXT NULL,
+        expires_at DATETIME NOT NULL,
+        is_used BOOLEAN DEFAULT FALSE,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_email_type (email, type),
+        INDEX idx_expires (expires_at)
+      )
+    `);
+
+    // 2. Pastikan kolom tambahan pada tabel lama tersedia tanpa menghapus data eksisting
+    await ensureColumn(
+      'transactions',
+      'order_type',
+      "ALTER TABLE transactions ADD COLUMN order_type VARCHAR(20) NOT NULL DEFAULT 'dine_in' AFTER cashier"
+    );
+    await ensureColumn(
+      'transactions',
+      'subtotal',
+      'ALTER TABLE transactions ADD COLUMN subtotal INT NOT NULL DEFAULT 0 AFTER order_type'
+    );
+    await ensureColumn(
+      'transactions',
+      'packaging_fee',
+      'ALTER TABLE transactions ADD COLUMN packaging_fee INT NOT NULL DEFAULT 0 AFTER subtotal'
+    );
+    await ensureColumn(
+      'transactions',
+      'rounding_amount',
+      'ALTER TABLE transactions ADD COLUMN rounding_amount INT NOT NULL DEFAULT 0 AFTER packaging_fee'
+    );
+    await ensureColumn(
+      'transactions',
+      'cash_received',
+      'ALTER TABLE transactions ADD COLUMN cash_received INT NULL DEFAULT NULL AFTER total'
+    );
+    await ensureColumn(
+      'transactions',
+      'change_amount',
+      'ALTER TABLE transactions ADD COLUMN change_amount INT NULL DEFAULT NULL AFTER cash_received'
+    );
+    await ensureColumn(
+      'transactions',
+      'notes',
+      'ALTER TABLE transactions ADD COLUMN notes TEXT NULL DEFAULT NULL AFTER payment_method'
+    );
+    await ensureColumn(
+      'transaction_items',
+      'sambal',
+      'ALTER TABLE transaction_items ADD COLUMN sambal VARCHAR(50) NULL DEFAULT NULL AFTER product_name'
+    );
+
+    console.log('✅ Auto-migration database selesai (seluruh tabel & kolom sinkron).');
+    return true;
+  } catch (error) {
+    console.warn('⚠️  Peringatan auto-migration database:', error.message);
+    return false;
+  }
+}
+
 module.exports = {
   pool,
   testDbConnection,
+  runAutoMigrations,
 };

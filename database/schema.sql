@@ -55,10 +55,15 @@ CREATE TABLE IF NOT EXISTS transactions (
     trx_code VARCHAR(50) NOT NULL UNIQUE,
     time VARCHAR(10) NOT NULL,
     cashier VARCHAR(100) NOT NULL,
+    order_type VARCHAR(20) NOT NULL DEFAULT 'dine_in',
+    subtotal INT NOT NULL DEFAULT 0,
+    packaging_fee INT NOT NULL DEFAULT 0,
+    rounding_amount INT NOT NULL DEFAULT 0,
     total INT NOT NULL,
-    payment_method VARCHAR(50) NOT NULL,
     cash_received INT DEFAULT NULL,
     change_amount INT DEFAULT NULL,
+    payment_method VARCHAR(50) NOT NULL,
+    notes TEXT DEFAULT NULL,
     status VARCHAR(50) DEFAULT 'Selesai',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
@@ -133,8 +138,8 @@ CREATE TABLE IF NOT EXISTS store_settings (
     jam_tutup_weekend VARCHAR(20) DEFAULT '23:00 WIB',
     auto_close_kasir BOOLEAN DEFAULT FALSE,
     istirahat_sore BOOLEAN DEFAULT FALSE,
-    pajak_persen VARCHAR(10) DEFAULT '10',
-    pajak_tipe VARCHAR(20) DEFAULT 'akhir',
+    pajak_persen VARCHAR(10) DEFAULT '0',
+    pajak_tipe VARCHAR(20) DEFAULT 'termasuk',
     biaya_kemasan VARCHAR(20) DEFAULT '2.000',
     aturan_pembulatan VARCHAR(100) DEFAULT 'Kelipatan Rp 500 terdekat',
     cetak_logo BOOLEAN DEFAULT TRUE,
@@ -160,7 +165,7 @@ INSERT IGNORE INTO store_settings (
     1, 'Ayam Geprek PrekDuaDara - Cabang', 'Spesial Ayam Geprek Cobek & Sambal Uleg Asli',
     'samping gerbang um/matos', '0812*********', 'halo.cabang@prekduadara.id', '9120003491824',
     '09:30 WIB', '22:00 WIB', '09:00 WIB', '23:00 WIB',
-    FALSE, FALSE, '10', 'akhir', '2.000', 'Kelipatan Rp 500 terdekat',
+    FALSE, FALSE, '0', 'termasuk', '2.000', 'Kelipatan Rp 500 terdekat',
     TRUE, TRUE, TRUE, TRUE, 'Matur nuwun sampun mampir! Pedasnya bikin nagih. Follow IG @prekduadara.id', TRUE,
     TRUE, TRUE, TRUE, TRUE
 );
