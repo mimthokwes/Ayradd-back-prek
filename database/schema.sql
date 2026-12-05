@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS products (
     price INT NOT NULL,
     category VARCHAR(50) DEFAULT 'Paket Menu',
     image VARCHAR(255) DEFAULT '',
+    sort_order INT NOT NULL DEFAULT 0,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -95,14 +96,14 @@ INSERT IGNORE INTO kasir (id, cashier_code, name, role_title, shift, status_live
 (3, '#KSR-003', 'Budi', 'Kasir', 'Shift Malam (17:00 - 22:00)', 'Standby / Rehat', TRUE);
 
 -- Menu Produk Resmi PrekDuaDara (7 Menu Final)
-INSERT IGNORE INTO products (id, name, description, price, category, image) VALUES
-(1, 'Ayam Geprek Bakar + Es Teh', 'Nasi + Ayam Geprek Bakar + Es Teh', 18000, 'Paket Menu', 'assets/images/geprek_bakar.jpg'),
-(2, 'Ayam Geprek Biasa + Es Teh', 'Nasi + Ayam Geprek Biasa + Es Teh', 17000, 'Paket Menu', 'assets/images/geprek_biasa.jpg'),
-(3, 'Ayam Geprek Mozzarella + Es Teh', 'Paket ayam geprek krispi dengan lelehan keju mozzarella, nasi & es teh sepuasnya', 22000, 'Paket Menu', 'assets/images/geprek_mozzarella.jpg'),
-(4, 'Ayam Geprek (Tanpa Nasi)', 'Potongan ayam geprek krispi tanpa nasi', 13000, 'Tambahan', 'assets/images/geprek_tanpa_nasi.jpg'),
-(5, 'Tahu & Tempe Geprek', 'Lauk pendamping tahu dan tempe goreng tepung krispi', 6000, 'Tambahan', 'assets/images/tahu_tempe.jpg'),
-(6, 'Telur Krispi', 'Telur dadar goreng tepung renyah', 5000, 'Tambahan', 'assets/images/telur_krispi.jpg'),
-(7, 'Jamur Krispi', 'Jamur tiram goreng tepung gurih dan renyah', 7000, 'Tambahan', 'assets/images/jamur_krispi.jpg');
+INSERT IGNORE INTO products (id, name, description, price, category, image, sort_order) VALUES
+(1, 'Ayam Geprek Bakar + Es Teh', 'Nasi + Ayam Geprek Bakar + Es Teh', 18000, 'Paket Menu', 'assets/images/geprek_bakar.jpg', 1),
+(2, 'Ayam Geprek Biasa + Es Teh', 'Nasi + Ayam Geprek Biasa + Es Teh', 17000, 'Paket Menu', 'assets/images/geprek_biasa.jpg', 2),
+(3, 'Ayam Geprek Mozzarella + Es Teh', 'Paket ayam geprek krispi dengan lelehan keju mozzarella, nasi & es teh sepuasnya', 22000, 'Paket Menu', 'assets/images/geprek_mozzarella.jpg', 3),
+(4, 'Ayam Geprek (Tanpa Nasi)', 'Potongan ayam geprek krispi tanpa nasi', 13000, 'Tambahan', 'assets/images/geprek_tanpa_nasi.jpg', 4),
+(5, 'Tahu & Tempe Geprek', 'Lauk pendamping tahu dan tempe goreng tepung krispi', 6000, 'Tambahan', 'assets/images/tahu_tempe.jpg', 5),
+(6, 'Telur Krispi', 'Telur dadar goreng tepung renyah', 5000, 'Tambahan', 'assets/images/telur_krispi.jpg', 6),
+(7, 'Jamur Krispi', 'Jamur tiram goreng tepung gurih dan renyah', 7000, 'Tambahan', 'assets/images/jamur_krispi.jpg', 7);
 
 -- Stok Bahan Baku Default (15 Bahan Baku)
 INSERT IGNORE INTO stocks (id, name, stock, unit, min_stock, status) VALUES

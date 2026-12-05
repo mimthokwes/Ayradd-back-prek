@@ -78,6 +78,7 @@ async function runAutoMigrations() {
         price INT NOT NULL,
         category VARCHAR(50) DEFAULT 'Paket Menu',
         image VARCHAR(255) DEFAULT '',
+        sort_order INT NOT NULL DEFAULT 0,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       )
     `);
@@ -221,6 +222,14 @@ async function runAutoMigrations() {
       'transactions',
       'notes',
       'ALTER TABLE transactions ADD COLUMN notes TEXT NULL DEFAULT NULL AFTER payment_method'
+    );
+    await ensureColumn(
+      'products',
+      'sort_order',
+      'ALTER TABLE products ADD COLUMN sort_order INT NOT NULL DEFAULT 0 AFTER image'
+    );
+    await pool.query(
+      'UPDATE products SET sort_order = id WHERE sort_order = 0 OR sort_order IS NULL'
     );
     await ensureColumn(
       'transaction_items',

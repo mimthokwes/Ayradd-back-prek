@@ -3,6 +3,43 @@ const path = require('path');
 const { pool } = require('../../config/db');
 
 const UPLOADS_DIR = path.join(__dirname, '../../../uploads/products');
+let productSortOrderEnsured = false;
+
+/**
+ * Pastikan kolom products.sort_order tersedia dan terisi pada data lama.
+ */
+async function ensureProductSortOrderColumn() {
+  if (productSortOrderEnsured) return;
+  try {
+    const [cols] = await pool.query("SHOW COLUMNS FROM `products` LIKE 'sort_order'");
+    if (cols.length === 0) {
+      await pool.query(
+        'ALTER TABLE products ADD COLUMN sort_order INT NOT NULL DEFAULT 0 AFTER image'
+      );
+    }
+
+    const [uninitialized] = await pool.query(
+      'SELECT id FROM products WHERE sort_order IS NULL OR sort_order <= 0 ORDER BY id ASC'
+    );
+    if (uninitialized.length > 0) {
+      const [maxRows] = await pool.query(
+        'SELECT COALESCE(MAX(sort_order), 0) AS maxOrder FROM products'
+      );
+      let nextOrder = Number(maxRows[0]?.maxOrder || 0);
+      for (const row of uninitialized) {
+        nextOrder += 1;
+        await pool.query('UPDATE products SET sort_order = ? WHERE id = ?', [
+          nextOrder,
+          row.id,
+        ]);
+      }
+    }
+
+    productSortOrderEnsured = true;
+  } catch (error) {
+    console.warn('Gagal memastikan kolom products.sort_order:', error.message);
+  }
+}
 
 /**
  * Menyimpan gambar base64 yang dikirim dari web ke folder uploads/products.
@@ -55,11 +92,14 @@ function removeUploadedImageFile(imagePath) {
 }
 
 /**
- * Controller: Ambil daftar seluruh menu produk dari MariaDB
+ * Controller: Ambil daftar seluruh menu produk dari MariaDB (terurut sesuai sort_order)
  */
 async function getAllProducts(req, res) {
   try {
-    const [rows] = await pool.query('SELECT * FROM products ORDER BY id ASC');
+    await ensureProductSortOrderColumn();
+    const [rows] = await pool.query(
+      'SELECT * FROM products ORDER BY CASE WHEN sort_order > 0 THEN 0 ELSE 1 END ASC, sort_order ASC, id ASC'
+    );
     return res.status(200).json({
       success: true,
       message: 'Berhasil mengambil daftar produk menu dari database',
@@ -79,6 +119,7 @@ async function getAllProducts(req, res) {
  */
 async function createProduct(req, res) {
   try {
+    await ensureProductSortOrderColumn();
     const { name, description, price, category, image } = req.body;
     if (
       !name ||
@@ -108,9 +149,21 @@ async function createProduct(req, res) {
     const cleanCategory = String(category).trim();
     const cleanImage = await processMenuImage(image);
 
+    if (!cleanImage) {
+      return res.status(400).json({
+        success: false,
+        message: 'Foto menu makanan wajib diunggah!',
+      });
+    }
+
+    const [maxOrderRows] = await pool.query(
+      'SELECT COALESCE(MAX(sort_order), 0) AS maxOrder FROM products'
+    );
+    const nextSortOrder = Number(maxOrderRows[0]?.maxOrder || 0) + 1;
+
     const [result] = await pool.query(
-      'INSERT INTO products (name, description, price, category, image) VALUES (?, ?, ?, ?, ?)',
-      [cleanName, cleanDescription, numericPrice, cleanCategory, cleanImage]
+      'INSERT INTO products (name, description, price, category, image, sort_order) VALUES (?, ?, ?, ?, ?, ?)',
+      [cleanName, cleanDescription, numericPrice, cleanCategory, cleanImage, nextSortOrder]
     );
 
     return res.status(201).json({
@@ -123,6 +176,7 @@ async function createProduct(req, res) {
         price: numericPrice,
         category: cleanCategory,
         image: cleanImage,
+        sort_order: nextSortOrder,
       },
     });
   } catch (error) {
@@ -139,8 +193,9 @@ async function createProduct(req, res) {
  */
 async function updateProduct(req, res) {
   try {
+    await ensureProductSortOrderColumn();
     const { id } = req.params;
-    const { name, description, price, category, image } = req.body;
+    const { name, description, price, category, image, sort_order: sortOrderRaw } = req.body;
 
     const [rows] = await pool.query('SELECT * FROM products WHERE id = ?', [id]);
     if (rows.length === 0) {
@@ -185,9 +240,14 @@ async function updateProduct(req, res) {
       });
     }
 
+    const parsedSortOrder =
+      sortOrderRaw !== undefined && sortOrderRaw !== null && !Number.isNaN(Number(sortOrderRaw))
+        ? Math.max(1, Math.round(Number(sortOrderRaw)))
+        : (Number(current.sort_order) > 0 ? Number(current.sort_order) : current.id);
+
     await pool.query(
-      'UPDATE products SET name = ?, description = ?, price = ?, category = ?, image = ? WHERE id = ?',
-      [updatedName, updatedDescription, updatedPrice, updatedCategory, updatedImage, current.id]
+      'UPDATE products SET name = ?, description = ?, price = ?, category = ?, image = ?, sort_order = ? WHERE id = ?',
+      [updatedName, updatedDescription, updatedPrice, updatedCategory, updatedImage, parsedSortOrder, current.id]
     );
 
     return res.status(200).json({
@@ -200,6 +260,7 @@ async function updateProduct(req, res) {
         price: updatedPrice,
         category: updatedCategory,
         image: updatedImage,
+        sort_order: parsedSortOrder,
       },
     });
   } catch (error) {
@@ -246,9 +307,98 @@ async function deleteProduct(req, res) {
   }
 }
 
+/**
+ * Controller: Simpan urutan menu baru (sort_order) secara atomik
+ */
+async function reorderProducts(req, res) {
+  let connection;
+  try {
+    await ensureProductSortOrderColumn();
+    const { orderedIds } = req.body || {};
+
+    if (!Array.isArray(orderedIds) || orderedIds.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Field orderedIds (array ID menu) wajib diisi!',
+      });
+    }
+
+    const requestedIds = [];
+    const seen = new Set();
+    for (const rawId of orderedIds) {
+      const idNum = Number(rawId);
+      if (!Number.isInteger(idNum) || idNum <= 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'Semua item di orderedIds harus berupa ID numerik yang valid!',
+        });
+      }
+      if (!seen.has(idNum)) {
+        seen.add(idNum);
+        requestedIds.push(idNum);
+      }
+    }
+
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+
+    const [existingRows] = await connection.query(
+      'SELECT id FROM products ORDER BY CASE WHEN sort_order > 0 THEN 0 ELSE 1 END ASC, sort_order ASC, id ASC'
+    );
+    const existingSet = new Set(existingRows.map((r) => Number(r.id)));
+
+    const finalOrder = [];
+    for (const idNum of requestedIds) {
+      if (existingSet.has(idNum)) {
+        finalOrder.push(idNum);
+      }
+    }
+    for (const row of existingRows) {
+      const idNum = Number(row.id);
+      if (!seen.has(idNum)) {
+        finalOrder.push(idNum);
+      }
+    }
+
+    for (let i = 0; i < finalOrder.length; i++) {
+      await connection.query('UPDATE products SET sort_order = ? WHERE id = ?', [
+        i + 1,
+        finalOrder[i],
+      ]);
+    }
+
+    await connection.commit();
+    connection.release();
+    connection = null;
+
+    const [updatedRows] = await pool.query(
+      'SELECT * FROM products ORDER BY CASE WHEN sort_order > 0 THEN 0 ELSE 1 END ASC, sort_order ASC, id ASC'
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: 'Urutan menu berhasil diperbarui di database',
+      data: updatedRows,
+    });
+  } catch (error) {
+    if (connection) {
+      try {
+        await connection.rollback();
+      } catch (_) {}
+      connection.release();
+    }
+    console.error('Error saat mengubah urutan produk:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Gagal memperbarui urutan menu di database',
+    });
+  }
+}
+
 module.exports = {
   getAllProducts,
   createProduct,
   updateProduct,
+  reorderProducts,
   deleteProduct,
 };
