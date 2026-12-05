@@ -64,6 +64,7 @@ async function runAutoMigrations() {
         name VARCHAR(100) NOT NULL,
         role_title VARCHAR(50) DEFAULT 'Kasir',
         shift VARCHAR(50) DEFAULT 'Shift Pagi (08:00 - 12:00)',
+        passkey VARCHAR(6) NOT NULL DEFAULT '123456',
         status_live ENUM('Aktif Melayani', 'Standby / Rehat', 'Selesai Shift / Off') DEFAULT 'Aktif Melayani',
         is_active BOOLEAN DEFAULT TRUE,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -222,6 +223,14 @@ async function runAutoMigrations() {
       'transactions',
       'notes',
       'ALTER TABLE transactions ADD COLUMN notes TEXT NULL DEFAULT NULL AFTER payment_method'
+    );
+    await ensureColumn(
+      'kasir',
+      'passkey',
+      "ALTER TABLE kasir ADD COLUMN passkey VARCHAR(6) NOT NULL DEFAULT '123456' AFTER shift"
+    );
+    await pool.query(
+      "UPDATE kasir SET passkey = '123456' WHERE passkey IS NULL OR passkey = '' OR CHAR_LENGTH(passkey) != 6"
     );
     await ensureColumn(
       'products',

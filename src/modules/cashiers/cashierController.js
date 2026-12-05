@@ -1,4 +1,49 @@
 const { pool } = require('../../config/db');
+const { verifyAccessToken } = require('../../config/jwt');
+
+let kasirPasskeyEnsured = false;
+
+/**
+ * Pastikan kolom kasir.passkey tersedia untuk skema database lama.
+ */
+async function ensureKasirPasskeyColumn() {
+  if (kasirPasskeyEnsured) return;
+  try {
+    const [cols] = await pool.query("SHOW COLUMNS FROM `kasir` LIKE 'passkey'");
+    if (cols.length === 0) {
+      await pool.query(
+        "ALTER TABLE kasir ADD COLUMN passkey VARCHAR(6) NOT NULL DEFAULT '123456' AFTER shift"
+      );
+    }
+    await pool.query(
+      "UPDATE kasir SET passkey = '123456' WHERE passkey IS NULL OR passkey = '' OR CHAR_LENGTH(passkey) != 6"
+    );
+    kasirPasskeyEnsured = true;
+  } catch (error) {
+    console.warn('Gagal memastikan kolom kasir.passkey:', error.message);
+  }
+}
+
+/**
+ * Cek apakah request menyertakan JWT Admin yang valid (untuk menampilkan passkey di Web Admin
+ * dan mengizinkan toggle status live langsung dari dashboard admin).
+ */
+function hasValidAdminAuth(req) {
+  const authHeader = req.headers['authorization'] || req.headers['Authorization'];
+  if (!authHeader || typeof authHeader !== 'string') return false;
+  const parts = authHeader.split(' ');
+  if (parts.length !== 2 || parts[0] !== 'Bearer') return false;
+  try {
+    verifyAccessToken(parts[1]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isValidSixDigitPasskey(value) {
+  return typeof value === 'string' && /^\d{6}$/.test(value.trim());
+}
 
 /**
  * Helper: Cek apakah waktu saat ini masuk dalam rentang jam shift
@@ -35,6 +80,8 @@ function isCurrentTimeWithinShift(shiftStr) {
  */
 async function getAllCashiers(req, res) {
   try {
+    await ensureKasirPasskeyColumn();
+    const includePasskey = hasValidAdminAuth(req);
     const [rows] = await pool.query('SELECT * FROM kasir ORDER BY id ASC');
     
     const formatted = rows.map((c) => {
@@ -51,6 +98,7 @@ async function getAllCashiers(req, res) {
         name: c.name,
         roleTitle: c.role_title || 'Kasir',
         shift: c.shift,
+        ...(includePasskey ? { passkey: c.passkey || '123456' } : {}),
         statusLive,
         isActive,
         createdAt: c.created_at,
@@ -76,28 +124,59 @@ async function getAllCashiers(req, res) {
  */
 async function createCashier(req, res) {
   try {
-    const { name, shift } = req.body;
+    await ensureKasirPasskeyColumn();
+    const {
+      cashier_code: requestedCode,
+      name,
+      role_title: roleTitle,
+      shift,
+      passkey,
+      status_live: statusLive,
+      is_active: isActive,
+    } = req.body;
 
-    if (!name || name.trim() === '') {
+    if (!name || String(name).trim() === '') {
       return res.status(400).json({
         success: false,
         message: 'Nama kasir wajib diisi!',
       });
     }
 
-    // Hitung nomor kode kasir berikutnya (misal: #KSR-004)
-    const [[countResult]] = await pool.query('SELECT COUNT(*) as count FROM kasir');
-    const cashierCode = `#KSR-${String(countResult.count + 1).padStart(3, '0')}`;
+    const cleanPasskey = passkey !== undefined && passkey !== null ? String(passkey).trim() : '';
+    if (!isValidSixDigitPasskey(cleanPasskey)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Passkey kasir wajib berupa 6 digit angka!',
+      });
+    }
+
+    // Hitung nomor kode kasir berikutnya (misal: #KSR-004) jika tidak dikirim dari form
+    let cashierCode = requestedCode ? String(requestedCode).trim().toUpperCase() : '';
+    if (cashierCode && !cashierCode.startsWith('#')) {
+      cashierCode = `#${cashierCode}`;
+    }
+    if (!cashierCode) {
+      const [[countResult]] = await pool.query('SELECT COUNT(*) as count FROM kasir');
+      cashierCode = `#KSR-${String(countResult.count + 1).padStart(3, '0')}`;
+    }
+
+    const cleanRole = roleTitle && String(roleTitle).trim() ? String(roleTitle).trim() : 'Kasir';
+    const cleanShift = shift || 'Shift Pagi (08:00 - 12:00)';
+    const activeFlag = isActive !== undefined ? Boolean(isActive) : true;
+    const initialStatus = !activeFlag
+      ? 'Selesai Shift / Off'
+      : (statusLive || 'Standby / Rehat');
 
     const [result] = await pool.query(
-      'INSERT INTO kasir (cashier_code, name, role_title, shift, status_live, is_active) VALUES (?, ?, ?, ?, ?, ?)',
+      'INSERT INTO kasir (cashier_code, name, role_title, shift, passkey, status_live, is_active) VALUES (?, ?, ?, ?, ?, ?, ?)',
       [
         cashierCode,
-        name.trim(),
-        'Kasir',
-        shift || 'Shift Pagi (08:00 - 12:00)',
-        'Standby / Rehat',
-        true,
+        String(name).trim(),
+        cleanRole,
+        cleanShift,
+        cleanPasskey,
+        initialStatus,
+        activeFlag,
       ]
     );
 
@@ -107,11 +186,12 @@ async function createCashier(req, res) {
       data: {
         id: cashierCode,
         dbId: result.insertId,
-        name: name.trim(),
-        roleTitle: 'Kasir',
-        shift: shift || 'Shift Pagi (08:00 - 12:00)',
-        statusLive: 'Standby / Rehat',
-        isActive: true,
+        name: String(name).trim(),
+        roleTitle: cleanRole,
+        shift: cleanShift,
+        ...(hasValidAdminAuth(req) ? { passkey: cleanPasskey } : {}),
+        statusLive: initialStatus,
+        isActive: activeFlag,
       },
     });
   } catch (error) {
@@ -215,8 +295,9 @@ async function deleteCashier(req, res) {
  */
 async function updateCashier(req, res) {
   try {
+    await ensureKasirPasskeyColumn();
     const { id } = req.params;
-    const { name, role_title, shift, status_live } = req.body;
+    const { name, role_title, shift, passkey, status_live, is_active } = req.body;
 
     const [rows] = await pool.query('SELECT * FROM kasir WHERE cashier_code = ? OR id = ?', [id, id]);
     if (rows.length === 0) {
@@ -224,14 +305,27 @@ async function updateCashier(req, res) {
     }
 
     const current = rows[0];
-    const updatedName = name !== undefined ? name.trim() : current.name;
-    const updatedRole = role_title !== undefined ? role_title.trim() : current.role_title;
-    const updatedShift = shift !== undefined ? shift.trim() : current.shift;
-    const updatedStatus = status_live !== undefined ? status_live.trim() : current.status_live;
+    const updatedName = name !== undefined ? String(name).trim() : current.name;
+    const updatedRole = role_title !== undefined ? String(role_title).trim() : current.role_title;
+    const updatedShift = shift !== undefined ? String(shift).trim() : current.shift;
+    const updatedActive = is_active !== undefined ? Boolean(is_active) : Boolean(current.is_active);
+    const updatedStatus = status_live !== undefined ? String(status_live).trim() : current.status_live;
+
+    let updatedPasskey = current.passkey || '123456';
+    if (passkey !== undefined && passkey !== null && String(passkey).trim() !== '') {
+      const cleanPasskey = String(passkey).trim();
+      if (!isValidSixDigitPasskey(cleanPasskey)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Passkey kasir wajib berupa 6 digit angka!',
+        });
+      }
+      updatedPasskey = cleanPasskey;
+    }
 
     await pool.query(
-      'UPDATE kasir SET name = ?, role_title = ?, shift = ?, status_live = ? WHERE id = ?',
-      [updatedName, updatedRole, updatedShift, updatedStatus, current.id]
+      'UPDATE kasir SET name = ?, role_title = ?, shift = ?, passkey = ?, status_live = ?, is_active = ? WHERE id = ?',
+      [updatedName, updatedRole, updatedShift, updatedPasskey, updatedStatus, updatedActive, current.id]
     );
 
     return res.status(200).json({
@@ -243,13 +337,14 @@ async function updateCashier(req, res) {
         name: updatedName,
         roleTitle: updatedRole,
         shift: updatedShift,
+        ...(hasValidAdminAuth(req) ? { passkey: updatedPasskey } : {}),
         statusLive: updatedStatus,
-        isActive: Boolean(current.is_active),
+        isActive: updatedActive,
       },
     });
   } catch (error) {
     console.error('Error saat mengupdate kasir:', error);
-    return res.status(200).json({ success: false, message: 'Gagal mengupdate staf kasir' });
+    return res.status(500).json({ success: false, message: 'Gagal mengupdate staf kasir' });
   }
 }
 
@@ -260,7 +355,8 @@ async function updateCashier(req, res) {
  */
 async function loginCashier(req, res) {
   try {
-    const { cashier, id } = req.body;
+    await ensureKasirPasskeyColumn();
+    const { cashier, id, passkey } = req.body;
     const identifier = cashier || id;
 
     if (!identifier) {
@@ -290,6 +386,26 @@ async function loginCashier(req, res) {
         success: false,
         message: `Staf kasir '${identifier}' tidak ditemukan atau sedang dinonaktifkan!`,
       });
+    }
+
+    const isAdminOverride = hasValidAdminAuth(req) && passkey === undefined;
+    if (!isAdminOverride) {
+      const cleanPasskey =
+        passkey !== undefined && passkey !== null ? String(passkey).trim() : '';
+      if (!isValidSixDigitPasskey(cleanPasskey)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Passkey wajib berupa 6 digit angka!',
+        });
+      }
+
+      const expectedPasskey = String(matched.passkey || '123456').trim();
+      if (cleanPasskey !== expectedPasskey) {
+        return res.status(401).json({
+          success: false,
+          message: 'Passkey salah! Periksa kembali 6 digit passkey kasir Anda.',
+        });
+      }
     }
 
     // Set kasir yang login menjadi 'Aktif Melayani'
