@@ -4,7 +4,7 @@ const { verifyAccessToken } = require('../../config/jwt');
 let kasirPasskeyEnsured = false;
 
 /**
- * Pastikan kolom kasir.passkey tersedia untuk skema database lama.
+ * Pastikan kolom kasir.passkey & kasir.passkey_version tersedia untuk skema database lama.
  */
 async function ensureKasirPasskeyColumn() {
   if (kasirPasskeyEnsured) return;
@@ -18,9 +18,20 @@ async function ensureKasirPasskeyColumn() {
     await pool.query(
       "UPDATE kasir SET passkey = '123456' WHERE passkey IS NULL OR passkey = '' OR CHAR_LENGTH(passkey) != 6"
     );
+    const [versionCols] = await pool.query(
+      "SHOW COLUMNS FROM `kasir` LIKE 'passkey_version'"
+    );
+    if (versionCols.length === 0) {
+      await pool.query(
+        'ALTER TABLE kasir ADD COLUMN passkey_version INT NOT NULL DEFAULT 1 AFTER passkey'
+      );
+    }
+    await pool.query(
+      'UPDATE kasir SET passkey_version = 1 WHERE passkey_version IS NULL OR passkey_version < 1'
+    );
     kasirPasskeyEnsured = true;
   } catch (error) {
-    console.warn('Gagal memastikan kolom kasir.passkey:', error.message);
+    console.warn('Gagal memastikan kolom passkey kasir:', error.message);
   }
 }
 
@@ -99,6 +110,7 @@ async function getAllCashiers(req, res) {
         roleTitle: c.role_title || 'Kasir',
         shift: c.shift,
         ...(includePasskey ? { passkey: c.passkey || '123456' } : {}),
+        passkeyVersion: Number(c.passkey_version) || 1,
         statusLive,
         isActive,
         createdAt: c.created_at,
@@ -168,13 +180,14 @@ async function createCashier(req, res) {
       : (statusLive || 'Standby / Rehat');
 
     const [result] = await pool.query(
-      'INSERT INTO kasir (cashier_code, name, role_title, shift, passkey, status_live, is_active) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO kasir (cashier_code, name, role_title, shift, passkey, passkey_version, status_live, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       [
         cashierCode,
         String(name).trim(),
         cleanRole,
         cleanShift,
         cleanPasskey,
+        1,
         initialStatus,
         activeFlag,
       ]
@@ -190,6 +203,7 @@ async function createCashier(req, res) {
         roleTitle: cleanRole,
         shift: cleanShift,
         ...(hasValidAdminAuth(req) ? { passkey: cleanPasskey } : {}),
+        passkeyVersion: 1,
         statusLive: initialStatus,
         isActive: activeFlag,
       },
@@ -309,9 +323,10 @@ async function updateCashier(req, res) {
     const updatedRole = role_title !== undefined ? String(role_title).trim() : current.role_title;
     const updatedShift = shift !== undefined ? String(shift).trim() : current.shift;
     const updatedActive = is_active !== undefined ? Boolean(is_active) : Boolean(current.is_active);
-    const updatedStatus = status_live !== undefined ? String(status_live).trim() : current.status_live;
+    let updatedStatus = status_live !== undefined ? String(status_live).trim() : current.status_live;
 
-    let updatedPasskey = current.passkey || '123456';
+    const currentPasskey = String(current.passkey || '123456').trim();
+    let updatedPasskey = currentPasskey;
     if (passkey !== undefined && passkey !== null && String(passkey).trim() !== '') {
       const cleanPasskey = String(passkey).trim();
       if (!isValidSixDigitPasskey(cleanPasskey)) {
@@ -323,14 +338,38 @@ async function updateCashier(req, res) {
       updatedPasskey = cleanPasskey;
     }
 
+    const passkeyChanged = updatedPasskey !== currentPasskey;
+    const currentPasskeyVersion = Number(current.passkey_version) || 1;
+    const updatedPasskeyVersion = passkeyChanged
+      ? currentPasskeyVersion + 1
+      : currentPasskeyVersion;
+
+    // Saat admin mengganti passkey, sesi aktif kasir di aplikasi POS harus berakhir
+    if (!updatedActive) {
+      updatedStatus = 'Selesai Shift / Off';
+    } else if (passkeyChanged) {
+      updatedStatus = 'Standby / Rehat';
+    }
+
     await pool.query(
-      'UPDATE kasir SET name = ?, role_title = ?, shift = ?, passkey = ?, status_live = ?, is_active = ? WHERE id = ?',
-      [updatedName, updatedRole, updatedShift, updatedPasskey, updatedStatus, updatedActive, current.id]
+      'UPDATE kasir SET name = ?, role_title = ?, shift = ?, passkey = ?, passkey_version = ?, status_live = ?, is_active = ? WHERE id = ?',
+      [
+        updatedName,
+        updatedRole,
+        updatedShift,
+        updatedPasskey,
+        updatedPasskeyVersion,
+        updatedStatus,
+        updatedActive,
+        current.id,
+      ]
     );
 
     return res.status(200).json({
       success: true,
-      message: `Data kasir ${updatedName} berhasil diperbarui!`,
+      message: passkeyChanged
+        ? `Passkey kasir ${updatedName} diperbarui dan sesi aktif kasir dikeluarkan!`
+        : `Data kasir ${updatedName} berhasil diperbarui!`,
       data: {
         id: current.cashier_code,
         dbId: current.id,
@@ -338,6 +377,9 @@ async function updateCashier(req, res) {
         roleTitle: updatedRole,
         shift: updatedShift,
         ...(hasValidAdminAuth(req) ? { passkey: updatedPasskey } : {}),
+        passkeyVersion: updatedPasskeyVersion,
+        passkeyChanged,
+        forceLogout: passkeyChanged,
         statusLive: updatedStatus,
         isActive: updatedActive,
       },
@@ -421,6 +463,7 @@ async function loginCashier(req, res) {
         id: matched.cashier_code,
         name: matched.name,
         shift: matched.shift,
+        passkeyVersion: Number(matched.passkey_version) || 1,
         statusLive: 'Aktif Melayani',
       },
     });

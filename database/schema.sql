@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS kasir (
     role_title VARCHAR(50) DEFAULT 'Kasir',
     shift VARCHAR(50) DEFAULT 'Shift Pagi (08:00 - 12:00)',
     passkey VARCHAR(6) NOT NULL DEFAULT '123456',
+    passkey_version INT NOT NULL DEFAULT 1,
     status_live ENUM('Aktif Melayani', 'Standby / Rehat', 'Selesai Shift / Off') DEFAULT 'Aktif Melayani',
     is_active BOOLEAN DEFAULT TRUE,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -91,10 +92,10 @@ INSERT IGNORE INTO users (id, name, email, password, role) VALUES
 (1, 'Admin', 'admin@gmail.com', '$2b$10$8RJxelWm9Iu/APPq6711IuP3Ajg4uOrEVtbxGQgO1X4HHSSp1GqZ2', 'owner');
 
 -- Daftar Staf Kasir POS (3 Kasir: Rian, Siti, Budi)
-INSERT IGNORE INTO kasir (id, cashier_code, name, role_title, shift, passkey, status_live, is_active) VALUES
-(1, '#KSR-001', 'Rian', 'Kasir', 'Shift Pagi (08:00 - 12:00)', '123456', 'Aktif Melayani', TRUE),
-(2, '#KSR-002', 'Siti', 'Kasir', 'Shift Siang (12:00 - 17:00)', '123456', 'Standby / Rehat', TRUE),
-(3, '#KSR-003', 'Budi', 'Kasir', 'Shift Malam (17:00 - 22:00)', '123456', 'Standby / Rehat', TRUE);
+INSERT IGNORE INTO kasir (id, cashier_code, name, role_title, shift, passkey, passkey_version, status_live, is_active) VALUES
+(1, '#KSR-001', 'Rian', 'Kasir', 'Shift Pagi (08:00 - 12:00)', '123456', 1, 'Aktif Melayani', TRUE),
+(2, '#KSR-002', 'Siti', 'Kasir', 'Shift Siang (12:00 - 17:00)', '123456', 1, 'Standby / Rehat', TRUE),
+(3, '#KSR-003', 'Budi', 'Kasir', 'Shift Malam (17:00 - 22:00)', '123456', 1, 'Standby / Rehat', TRUE);
 
 -- Menu Produk Resmi PrekDuaDara (7 Menu Final)
 INSERT IGNORE INTO products (id, name, description, price, category, image, sort_order) VALUES
