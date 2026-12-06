@@ -13,8 +13,9 @@ router.post('/', authMiddleware, productController.createProduct);
 router.put('/reorder', authMiddleware, productController.reorderProducts);
 router.patch('/reorder', authMiddleware, productController.reorderProducts);
 
-// PUT /api/products/:id - Perbarui produk (Protected JWT)
+// PUT / PATCH /api/products/:id - Perbarui produk (Protected JWT)
 router.put('/:id', authMiddleware, productController.updateProduct);
+router.patch('/:id', authMiddleware, productController.updateProduct);
 
 // DELETE /api/products/:id - Hapus produk (Protected JWT)
 router.delete('/:id', authMiddleware, productController.deleteProduct);

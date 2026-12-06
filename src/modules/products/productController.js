@@ -92,14 +92,33 @@ function removeUploadedImageFile(imagePath) {
 }
 
 /**
+ * Daftar kategori menu resmi PrekDuaDara (untuk referensi konsistensi Web & Mobile)
+ */
+const DEFAULT_PRODUCT_CATEGORIES = ['Paket Menu', 'Tambahan', 'Minuman'];
+
+/**
  * Controller: Ambil daftar seluruh menu produk dari MariaDB (terurut sesuai sort_order)
+ * Mendukung filter opsional query ?category=Minuman (atau ?kategori=Minuman)
  */
 async function getAllProducts(req, res) {
   try {
     await ensureProductSortOrderColumn();
-    const [rows] = await pool.query(
-      'SELECT * FROM products ORDER BY CASE WHEN sort_order > 0 THEN 0 ELSE 1 END ASC, sort_order ASC, id ASC'
-    );
+    const rawCategory = req.query.category ?? req.query.kategori;
+    const categoryFilter = typeof rawCategory === 'string' ? rawCategory.trim() : '';
+    const normalizedFilter = categoryFilter.toLowerCase();
+    const shouldFilterByCategory =
+      categoryFilter !== '' && normalizedFilter !== 'semua' && normalizedFilter !== 'all';
+
+    const orderByClause =
+      'ORDER BY CASE WHEN sort_order > 0 THEN 0 ELSE 1 END ASC, sort_order ASC, id ASC';
+
+    const [rows] = shouldFilterByCategory
+      ? await pool.query(
+          `SELECT * FROM products WHERE LOWER(TRIM(category)) = LOWER(?) ${orderByClause}`,
+          [categoryFilter]
+        )
+      : await pool.query(`SELECT * FROM products ${orderByClause}`);
+
     return res.status(200).json({
       success: true,
       message: 'Berhasil mengambil daftar produk menu dari database',
@@ -120,15 +139,16 @@ async function getAllProducts(req, res) {
 async function createProduct(req, res) {
   try {
     await ensureProductSortOrderColumn();
-    const { name, description, price, category, image } = req.body;
+    const { name, description, price, category, kategori, image } = req.body;
+    const rawCategory = category !== undefined ? category : kategori;
     if (
       !name ||
       String(name).trim() === '' ||
       price === undefined ||
       price === null ||
       price === '' ||
-      !category ||
-      String(category).trim() === ''
+      !rawCategory ||
+      String(rawCategory).trim() === ''
     ) {
       return res.status(400).json({
         success: false,
@@ -146,7 +166,7 @@ async function createProduct(req, res) {
 
     const cleanName = String(name).trim();
     const cleanDescription = description !== undefined && description !== null ? String(description).trim() : '';
-    const cleanCategory = String(category).trim();
+    const cleanCategory = String(rawCategory).trim();
     const cleanImage = await processMenuImage(image);
 
     if (!cleanImage) {
@@ -195,7 +215,8 @@ async function updateProduct(req, res) {
   try {
     await ensureProductSortOrderColumn();
     const { id } = req.params;
-    const { name, description, price, category, image, sort_order: sortOrderRaw } = req.body;
+    const { name, description, price, category, kategori, image, sort_order: sortOrderRaw } = req.body;
+    const rawCategory = category !== undefined ? category : kategori;
 
     const [rows] = await pool.query('SELECT * FROM products WHERE id = ?', [id]);
     if (rows.length === 0) {
@@ -215,7 +236,7 @@ async function updateProduct(req, res) {
       price !== undefined && price !== null && price !== ''
         ? Number(price)
         : Number(current.price);
-    const updatedCategory = category !== undefined ? String(category).trim() : current.category;
+    const updatedCategory = rawCategory !== undefined ? String(rawCategory).trim() : current.category;
     let updatedImage = current.image || '';
     if (image !== undefined && image !== null) {
       const processed = await processMenuImage(image);
@@ -396,6 +417,7 @@ async function reorderProducts(req, res) {
 }
 
 module.exports = {
+  DEFAULT_PRODUCT_CATEGORIES,
   getAllProducts,
   createProduct,
   updateProduct,
