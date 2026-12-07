@@ -1,7 +1,205 @@
 const { pool } = require('../../config/db');
 
+const DEFAULT_ACTIVE_DAYS = [1, 2, 3, 4, 5, 6, 7]; // 1=Senin .. 7=Minggu
+const DAY_NAME_TO_ISO = {
+  '1': 1, sen: 1, senin: 1, mon: 1, monday: 1,
+  '2': 2, sel: 2, selasa: 2, tue: 2, tuesday: 2,
+  '3': 3, rab: 3, rabu: 3, wed: 3, wednesday: 3,
+  '4': 4, kam: 4, kamis: 4, thu: 4, thursday: 4,
+  '5': 5, jum: 5, jumat: 5, "jum'at": 5, fri: 5, friday: 5,
+  '6': 6, sab: 6, sabtu: 6, sat: 6, saturday: 6,
+  '7': 7, '0': 7, min: 7, mgg: 7, minggu: 7, ahad: 7, sun: 7, sunday: 7,
+};
+
+const ISO_TO_DAY_NAME = {
+  1: 'Senin',
+  2: 'Selasa',
+  3: 'Rabu',
+  4: 'Kamis',
+  5: 'Jumat',
+  6: 'Sabtu',
+  7: 'Minggu',
+};
+
 /**
- * Pastikan tabel store_settings ada dan memiliki setidaknya 1 baris default
+ * Ekstrak komponen waktu saat ini pada zona waktu WIB (Asia/Jakarta)
+ */
+function getWibNowInfo(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Jakarta',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+
+  const map = {};
+  for (const part of parts) {
+    if (part.type !== 'literal') {
+      map[part.type] = part.value;
+    }
+  }
+
+  const weekdayToIso = { Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6, Sun: 7 };
+  const isoWeekday = weekdayToIso[map.weekday] || 1;
+  const hour = Number(map.hour) % 24;
+  const minute = Number(map.minute);
+  const second = Number(map.second);
+  const time = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+
+  return {
+    isoDate: `${map.year}-${map.month}-${map.day}`,
+    time,
+    timeWithSeconds: `${time}:${String(second).padStart(2, '0')}`,
+    hour,
+    minute,
+    totalMinutes: hour * 60 + minute,
+    isoWeekday,
+    dayName: ISO_TO_DAY_NAME[isoWeekday] || 'Senin',
+    isWeekend: isoWeekday === 6 || isoWeekday === 7,
+    timezone: 'Asia/Jakarta',
+  };
+}
+
+/**
+ * Normalisasi string waktu seperti "09:30 WIB", "09.30", atau "9:30" menjadi "HH:mm"
+ */
+function normalizeTimeHHMM(rawValue, fallback = '09:30') {
+  if (rawValue === undefined || rawValue === null) return fallback;
+  const match = String(rawValue).trim().match(/(\d{1,2})[:.](\d{2})/);
+  if (!match) return fallback;
+  const h = Number(match[1]);
+  const m = Number(match[2]);
+  if (!Number.isInteger(h) || !Number.isInteger(m) || h < 0 || h > 23 || m < 0 || m > 59) {
+    return fallback;
+  }
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+function timeHHMMToMinutes(hhmm) {
+  const [h, m] = String(hhmm).split(':').map(Number);
+  return h * 60 + m;
+}
+
+/**
+ * Parse daftar hari operasional aktif (1=Senin .. 7=Minggu) dari DB string, array, atau object
+ */
+function parseActiveDays(raw, fallback = DEFAULT_ACTIVE_DAYS) {
+  if (raw === undefined || raw === null) return [...fallback];
+
+  let tokens = [];
+  if (Array.isArray(raw)) {
+    tokens = raw;
+  } else if (typeof raw === 'object') {
+    for (const [key, val] of Object.entries(raw)) {
+      if (val === true || val === 1 || val === '1' || val === 'true') {
+        tokens.push(key);
+      }
+    }
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed === '') return [];
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+      try {
+        return parseActiveDays(JSON.parse(trimmed), fallback);
+      } catch (_) {}
+    }
+    tokens = trimmed.split(/[\s,;]+/).filter(Boolean);
+  } else {
+    return [...fallback];
+  }
+
+  const set = new Set();
+  for (const token of tokens) {
+    const normalized = String(token).trim().toLowerCase();
+    const iso = DAY_NAME_TO_ISO[normalized];
+    if (iso) set.add(iso);
+  }
+  return Array.from(set).sort((a, b) => a - b);
+}
+
+function parseOptionalBoolean(val) {
+  if (val === undefined || val === null) return null;
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') return val !== 0;
+  const str = String(val).trim().toLowerCase();
+  if (str === 'true' || str === '1' || str === 'yes') return true;
+  if (str === 'false' || str === '0' || str === 'no') return false;
+  return null;
+}
+
+/**
+ * Hitung status operasional & kunci kasir real-time berdasarkan WIB (Asia/Jakarta)
+ */
+function evaluateOperationalStatus(row = {}, now = new Date()) {
+  const wib = getWibNowInfo(now);
+  const activeDays =
+    row.active_days !== undefined && row.active_days !== null
+      ? parseActiveDays(row.active_days, DEFAULT_ACTIVE_DAYS)
+      : [...DEFAULT_ACTIVE_DAYS];
+
+  const isTodayActive = activeDays.includes(wib.isoWeekday);
+
+  const weekdayOpen = normalizeTimeHHMM(row.jam_buka_weekday, '09:30');
+  const weekdayClose = normalizeTimeHHMM(row.jam_tutup_weekday, '22:00');
+  const weekendOpen = normalizeTimeHHMM(row.jam_buka_weekend, '09:00');
+  const weekendClose = normalizeTimeHHMM(row.jam_tutup_weekend, '23:00');
+
+  const openTime = wib.isWeekend ? weekendOpen : weekdayOpen;
+  const closeTime = wib.isWeekend ? weekendClose : weekdayClose;
+
+  const openMinutes = timeHHMMToMinutes(openTime);
+  const closeMinutes = timeHHMMToMinutes(closeTime);
+
+  let isWithinTimeRange = false;
+  if (closeMinutes > openMinutes) {
+    isWithinTimeRange = wib.totalMinutes >= openMinutes && wib.totalMinutes < closeMinutes;
+  } else if (closeMinutes < openMinutes) {
+    // Mendukung jadwal lewat tengah malam (contoh 18:00 - 02:00)
+    isWithinTimeRange = wib.totalMinutes >= openMinutes || wib.totalMinutes < closeMinutes;
+  }
+
+  const isWithinHours = Boolean(isTodayActive && isWithinTimeRange);
+  const autoCloseCashier = Boolean(row.auto_close_kasir);
+  const isCashierLocked = Boolean(autoCloseCashier && !isWithinHours);
+
+  return {
+    timezone: wib.timezone,
+    server_time: wib.time,
+    server_time_wib: `${wib.time} WIB`,
+    server_date: wib.isoDate,
+    day_of_week: wib.isoWeekday,
+    day_name: wib.dayName,
+    is_weekend: wib.isWeekend,
+    is_today_active: isTodayActive,
+    active_days: activeDays,
+    open_time: openTime,
+    close_time: closeTime,
+    weekday_open_time: weekdayOpen,
+    weekday_close_time: weekdayClose,
+    weekend_open_time: weekendOpen,
+    weekend_close_time: weekendClose,
+    jam_buka_weekday: row.jam_buka_weekday || `${weekdayOpen} WIB`,
+    jam_tutup_weekday: row.jam_tutup_weekday || `${weekdayClose} WIB`,
+    jam_buka_weekend: row.jam_buka_weekend || `${weekendOpen} WIB`,
+    jam_tutup_weekend: row.jam_tutup_weekend || `${weekendClose} WIB`,
+    auto_close_cashier: autoCloseCashier,
+    auto_close_kasir: autoCloseCashier,
+    istirahat_sore: Boolean(row.istirahat_sore),
+    is_within_hours: isWithinHours,
+    is_cashier_locked: isCashierLocked,
+    lock_message: isCashierLocked
+      ? 'Kasir terkunci otomatis karena toko sudah tutup.'
+      : null,
+  };
+}
+
+/**
+ * Pastikan tabel store_settings beserta kolom operasional terbaru ada & memiliki baris default
  */
 async function ensureSettingsTable() {
   const createTableQuery = `
@@ -17,6 +215,7 @@ async function ensureSettingsTable() {
       jam_tutup_weekday VARCHAR(20) DEFAULT '22:00 WIB',
       jam_buka_weekend VARCHAR(20) DEFAULT '09:00 WIB',
       jam_tutup_weekend VARCHAR(20) DEFAULT '23:00 WIB',
+      active_days VARCHAR(100) NOT NULL DEFAULT '1,2,3,4,5,6,7',
       auto_close_kasir BOOLEAN DEFAULT FALSE,
       istirahat_sore BOOLEAN DEFAULT FALSE,
       pajak_persen VARCHAR(10) DEFAULT '0',
@@ -38,19 +237,26 @@ async function ensureSettingsTable() {
   `;
   await pool.query(createTableQuery);
 
+  const [activeDaysCols] = await pool.query("SHOW COLUMNS FROM `store_settings` LIKE 'active_days'");
+  if (activeDaysCols.length === 0) {
+    await pool.query(
+      "ALTER TABLE store_settings ADD COLUMN active_days VARCHAR(100) NOT NULL DEFAULT '1,2,3,4,5,6,7' AFTER jam_tutup_weekend"
+    );
+  }
+
   const [rows] = await pool.query('SELECT id FROM store_settings WHERE id = 1');
   if (rows.length === 0) {
     const insertDefaultQuery = `
       INSERT INTO store_settings (
         id, nama_warung, slogan, alamat, whatsapp, email_resto, nib,
-        jam_buka_weekday, jam_tutup_weekday, jam_buka_weekend, jam_tutup_weekend,
+        jam_buka_weekday, jam_tutup_weekday, jam_buka_weekend, jam_tutup_weekend, active_days,
         auto_close_kasir, istirahat_sore, pajak_persen, pajak_tipe, biaya_kemasan, aturan_pembulatan,
         cetak_logo, cetak_alamat, nomor_antrian_besar, kode_qris_dinamis, pesan_footer, auto_print_lunas,
         channel_tunai, channel_qris, channel_edc, channel_ojol
       ) VALUES (
         1, 'Ayam Geprek PrekDuaDara - Cabang', 'Spesial Ayam Geprek Cobek & Sambal Uleg Asli',
         'samping gerbang um/matos', '0812*********', 'halo.cabang@prekduadara.id', '9120003491824',
-        '09:30 WIB', '22:00 WIB', '09:00 WIB', '23:00 WIB',
+        '09:30 WIB', '22:00 WIB', '09:00 WIB', '23:00 WIB', '1,2,3,4,5,6,7',
         FALSE, FALSE, '0', 'termasuk', '2.000', 'Kelipatan Rp 500 terdekat',
         TRUE, TRUE, TRUE, TRUE, 'Matur nuwun sampun mampir! Pedasnya bikin nagih. Follow IG @prekduadara.id', TRUE,
         TRUE, TRUE, TRUE, TRUE
@@ -61,9 +267,20 @@ async function ensureSettingsTable() {
 }
 
 /**
- * Format data dari database ke camelCase untuk frontend
+ * Helper internal: baca pengaturan operasional terbaru dari DB & hitung status WIB real-time
  */
-function formatSettings(row) {
+async function getOperationalStatusFromDb(now = new Date()) {
+  await ensureSettingsTable();
+  const [rows] = await pool.query('SELECT * FROM store_settings WHERE id = 1 LIMIT 1');
+  const row = rows[0] || {};
+  return evaluateOperationalStatus(row, now);
+}
+
+/**
+ * Format data dari database ke camelCase (Web) + field operasional real-time (Mobile)
+ */
+function formatSettings(row, now = new Date()) {
+  const operational = evaluateOperationalStatus(row, now);
   return {
     namaWarung: row.nama_warung || '',
     slogan: row.slogan || '',
@@ -75,8 +292,17 @@ function formatSettings(row) {
     jamTutupWeekday: row.jam_tutup_weekday || '22:00 WIB',
     jamBukaWeekend: row.jam_buka_weekend || '09:00 WIB',
     jamTutupWeekend: row.jam_tutup_weekend || '23:00 WIB',
+    activeDays: operational.active_days,
     autoCloseKasir: Boolean(row.auto_close_kasir),
     istirahatSore: Boolean(row.istirahat_sore),
+    // Field sinkronisasi operasional & auto-close (kompatibel langsung dengan Mobile Flutter)
+    open_time: operational.open_time,
+    close_time: operational.close_time,
+    active_days: operational.active_days,
+    auto_close_cashier: operational.auto_close_cashier,
+    is_within_hours: operational.is_within_hours,
+    is_cashier_locked: operational.is_cashier_locked,
+    operational,
     pajakPersen:
       row.pajak_persen !== undefined &&
       row.pajak_persen !== null &&
@@ -101,7 +327,7 @@ function formatSettings(row) {
 }
 
 /**
- * Controller: GET /api/settings - Ambil konfigurasi pengaturan toko
+ * Controller: GET /api/settings - Ambil konfigurasi pengaturan toko (dapat diakses Admin & Kasir)
  */
 async function getSettings(req, res) {
   try {
@@ -129,12 +355,86 @@ async function getSettings(req, res) {
 }
 
 /**
- * Controller: PUT /api/settings - Update konfigurasi pengaturan toko
+ * Controller: GET /api/settings/operational - Ambil jadwal operasional & status auto-close real-time WIB
+ * Dapat diakses langsung oleh Kasir (Flutter Mobile) maupun Admin
+ */
+async function getOperationalSettings(req, res) {
+  try {
+    const operational = await getOperationalStatusFromDb();
+    return res.status(200).json({
+      success: true,
+      message: 'Berhasil mengambil status operasional toko',
+      data: operational,
+    });
+  } catch (error) {
+    console.error('Error saat mengambil status operasional toko:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Gagal mengambil status operasional toko: ' + error.message,
+    });
+  }
+}
+
+/**
+ * Controller: PUT / POST / PATCH /api/settings - Update konfigurasi pengaturan toko
  */
 async function updateSettings(req, res) {
   try {
     await ensureSettingsTable();
     const body = req.body || {};
+
+    const hasExplicitWeekdayOpen =
+      body.jamBukaWeekday !== undefined ||
+      body.jam_buka_weekday !== undefined ||
+      body.weekdayOpenTime !== undefined ||
+      body.weekday_open_time !== undefined;
+    const hasExplicitWeekdayClose =
+      body.jamTutupWeekday !== undefined ||
+      body.jam_tutup_weekday !== undefined ||
+      body.weekdayCloseTime !== undefined ||
+      body.weekday_close_time !== undefined;
+    const hasExplicitWeekendOpen =
+      body.jamBukaWeekend !== undefined ||
+      body.jam_buka_weekend !== undefined ||
+      body.weekendOpenTime !== undefined ||
+      body.weekend_open_time !== undefined;
+    const hasExplicitWeekendClose =
+      body.jamTutupWeekend !== undefined ||
+      body.jam_tutup_weekend !== undefined ||
+      body.weekendCloseTime !== undefined ||
+      body.weekend_close_time !== undefined;
+
+    const genericOpenTime = body.openTime ?? body.open_time;
+    const genericCloseTime = body.closeTime ?? body.close_time;
+
+    const rawJamBukaWeekday = hasExplicitWeekdayOpen
+      ? (body.jamBukaWeekday ?? body.jam_buka_weekday ?? body.weekdayOpenTime ?? body.weekday_open_time)
+      : genericOpenTime;
+    const rawJamTutupWeekday = hasExplicitWeekdayClose
+      ? (body.jamTutupWeekday ?? body.jam_tutup_weekday ?? body.weekdayCloseTime ?? body.weekday_close_time)
+      : genericCloseTime;
+    const rawJamBukaWeekend = hasExplicitWeekendOpen
+      ? (body.jamBukaWeekend ?? body.jam_buka_weekend ?? body.weekendOpenTime ?? body.weekend_open_time)
+      : (!hasExplicitWeekdayOpen ? genericOpenTime : undefined);
+    const rawJamTutupWeekend = hasExplicitWeekendClose
+      ? (body.jamTutupWeekend ?? body.jam_tutup_weekend ?? body.weekendCloseTime ?? body.weekend_close_time)
+      : (!hasExplicitWeekdayClose ? genericCloseTime : undefined);
+    const rawAutoClose =
+      body.autoCloseKasir ??
+      body.auto_close_kasir ??
+      body.autoCloseCashier ??
+      body.auto_close_cashier;
+    const rawIstirahatSore = body.istirahatSore ?? body.istirahat_sore;
+    const rawActiveDays =
+      body.activeDays ??
+      body.active_days ??
+      body.hariOperasional ??
+      body.hari_operasional;
+
+    const normalizedActiveDays =
+      rawActiveDays !== undefined
+        ? parseActiveDays(rawActiveDays, []).join(',')
+        : null;
 
     const updateQuery = `
       UPDATE store_settings SET
@@ -148,6 +448,7 @@ async function updateSettings(req, res) {
         jam_tutup_weekday = COALESCE(?, jam_tutup_weekday),
         jam_buka_weekend = COALESCE(?, jam_buka_weekend),
         jam_tutup_weekend = COALESCE(?, jam_tutup_weekend),
+        active_days = COALESCE(?, active_days),
         auto_close_kasir = COALESCE(?, auto_close_kasir),
         istirahat_sore = COALESCE(?, istirahat_sore),
         pajak_persen = COALESCE(?, pajak_persen),
@@ -174,12 +475,13 @@ async function updateSettings(req, res) {
       body.whatsapp !== undefined ? body.whatsapp : null,
       body.emailResto !== undefined ? body.emailResto : null,
       body.nib !== undefined ? body.nib : null,
-      body.jamBukaWeekday !== undefined ? body.jamBukaWeekday : null,
-      body.jamTutupWeekday !== undefined ? body.jamTutupWeekday : null,
-      body.jamBukaWeekend !== undefined ? body.jamBukaWeekend : null,
-      body.jamTutupWeekend !== undefined ? body.jamTutupWeekend : null,
-      body.autoCloseKasir !== undefined ? body.autoCloseKasir : null,
-      body.istirahatSore !== undefined ? body.istirahatSore : null,
+      rawJamBukaWeekday !== undefined && rawJamBukaWeekday !== null ? String(rawJamBukaWeekday).trim() : null,
+      rawJamTutupWeekday !== undefined && rawJamTutupWeekday !== null ? String(rawJamTutupWeekday).trim() : null,
+      rawJamBukaWeekend !== undefined && rawJamBukaWeekend !== null ? String(rawJamBukaWeekend).trim() : null,
+      rawJamTutupWeekend !== undefined && rawJamTutupWeekend !== null ? String(rawJamTutupWeekend).trim() : null,
+      normalizedActiveDays,
+      parseOptionalBoolean(rawAutoClose),
+      parseOptionalBoolean(rawIstirahatSore),
       (() => {
         const rawPajak = body.pajakPersen !== undefined ? body.pajakPersen : body.pajak_persen;
         if (rawPajak === undefined) return null;
@@ -194,16 +496,16 @@ async function updateSettings(req, res) {
       })(),
       body.biayaKemasan !== undefined ? body.biayaKemasan : null,
       body.aturanPembulatan !== undefined ? body.aturanPembulatan : null,
-      body.cetakLogo !== undefined ? body.cetakLogo : null,
-      body.cetakAlamat !== undefined ? body.cetakAlamat : null,
-      body.nomorAntrianBesar !== undefined ? body.nomorAntrianBesar : null,
-      body.kodeQrisDinamis !== undefined ? body.kodeQrisDinamis : null,
+      parseOptionalBoolean(body.cetakLogo),
+      parseOptionalBoolean(body.cetakAlamat),
+      parseOptionalBoolean(body.nomorAntrianBesar),
+      parseOptionalBoolean(body.kodeQrisDinamis),
       body.pesanFooter !== undefined ? body.pesanFooter : null,
-      body.autoPrintLunas !== undefined ? body.autoPrintLunas : null,
-      body.channelTunai !== undefined ? body.channelTunai : null,
-      body.channelQris !== undefined ? body.channelQris : null,
-      body.channelEdc !== undefined ? body.channelEdc : null,
-      body.channelOjol !== undefined ? body.channelOjol : null,
+      parseOptionalBoolean(body.autoPrintLunas),
+      parseOptionalBoolean(body.channelTunai),
+      parseOptionalBoolean(body.channelQris),
+      parseOptionalBoolean(body.channelEdc),
+      parseOptionalBoolean(body.channelOjol),
     ];
 
     await pool.query(updateQuery, values);
@@ -225,6 +527,9 @@ async function updateSettings(req, res) {
 
 module.exports = {
   getSettings,
+  getOperationalSettings,
   updateSettings,
+  getOperationalStatusFromDb,
+  evaluateOperationalStatus,
+  getWibNowInfo,
 };
-

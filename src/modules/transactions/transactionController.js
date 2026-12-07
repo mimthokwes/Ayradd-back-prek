@@ -1,4 +1,5 @@
 const { pool } = require('../../config/db');
+const { getOperationalStatusFromDb } = require('../settings/settingsController');
 
 let transactionColumnsEnsured = false;
 
@@ -220,6 +221,17 @@ async function getTransactionById(req, res) {
  */
 async function createTransaction(req, res) {
   try {
+    // Validasi status auto-close kasir real-time berdasarkan jam operasional WIB
+    const operationalStatus = await getOperationalStatusFromDb();
+    if (operationalStatus.is_cashier_locked) {
+      return res.status(403).json({
+        success: false,
+        code: 'CASHIER_LOCKED',
+        message: 'Kasir terkunci otomatis karena toko sudah tutup.',
+        operational: operationalStatus,
+      });
+    }
+
     await ensureTransactionColumns();
 
     const body = req.body || {};

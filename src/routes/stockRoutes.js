@@ -9,7 +9,8 @@ router.get('/', stockController.getAllStocks);
 // POST /api/stocks - Tambah bahan baku baru
 router.post('/', stockController.createStock);
 
-// PATCH /api/stocks/:id - Tambah atau kurangi stok / set nilai langsung
+// PUT / PATCH /api/stocks/:id - Perbarui info bahan baku / tambah atau kurangi stok
+router.put('/:id', stockController.updateStock);
 router.patch('/:id', stockController.updateStock);
 
 // DELETE /api/stocks/:id - Hapus bahan baku

@@ -89,6 +89,7 @@ async function runAutoMigrations() {
       CREATE TABLE IF NOT EXISTS stocks (
         id INT AUTO_INCREMENT PRIMARY KEY,
         name VARCHAR(150) NOT NULL,
+        category VARCHAR(100) NOT NULL DEFAULT 'Bumbu & Sambal',
         stock DECIMAL(10,2) NOT NULL DEFAULT 0,
         unit VARCHAR(20) NOT NULL,
         min_stock DECIMAL(10,2) NOT NULL DEFAULT 0,
@@ -143,6 +144,7 @@ async function runAutoMigrations() {
         jam_tutup_weekday VARCHAR(20) DEFAULT '22:00 WIB',
         jam_buka_weekend VARCHAR(20) DEFAULT '09:00 WIB',
         jam_tutup_weekend VARCHAR(20) DEFAULT '23:00 WIB',
+        active_days VARCHAR(100) NOT NULL DEFAULT '1,2,3,4,5,6,7',
         auto_close_kasir BOOLEAN DEFAULT FALSE,
         istirahat_sore BOOLEAN DEFAULT FALSE,
         pajak_persen VARCHAR(10) DEFAULT '0',
@@ -253,6 +255,47 @@ async function runAutoMigrations() {
       'transaction_items',
       'sambal',
       'ALTER TABLE transaction_items ADD COLUMN sambal VARCHAR(50) NULL DEFAULT NULL AFTER product_name'
+    );
+
+    const [stockCategoryCols] = await pool.query("SHOW COLUMNS FROM `stocks` LIKE 'category'");
+    if (stockCategoryCols.length === 0) {
+      await pool.query(
+        "ALTER TABLE stocks ADD COLUMN category VARCHAR(100) NOT NULL DEFAULT 'Bumbu & Sambal' AFTER name"
+      );
+      console.log("   ➕ Kolom 'stocks.category' ditambahkan.");
+      await pool.query(`
+        UPDATE stocks SET category = CASE
+          WHEN LOWER(name) REGEXP 'ayam|telur|tahu|tempe|jamur|daging|ikan|bebek' THEN 'Protein & Unggas'
+          WHEN LOWER(name) REGEXP 'minyak|tepung|beras' THEN 'Tepung & Minyak'
+          WHEN LOWER(name) REGEXP 'teh|gula|kopi|susu|sirup|keju|mozzarella|minum|pelengkap' THEN 'Minuman & Pelengkap'
+          WHEN LOWER(name) REGEXP 'kemasan|box|cup|plastik|sedotan|kertas|sendok|bungkus' THEN 'Kemasan / Box'
+          ELSE 'Bumbu & Sambal'
+        END
+      `);
+    } else if (String(stockCategoryCols[0].Type || '').toLowerCase().startsWith('enum')) {
+      await pool.query(
+        "ALTER TABLE stocks MODIFY COLUMN category VARCHAR(100) NOT NULL DEFAULT 'Bumbu & Sambal'"
+      );
+      console.log("   🔄 Kolom 'stocks.category' diperbarui ke VARCHAR(100).");
+    }
+
+    await ensureColumn(
+      'store_settings',
+      'active_days',
+      "ALTER TABLE store_settings ADD COLUMN active_days VARCHAR(100) NOT NULL DEFAULT '1,2,3,4,5,6,7' AFTER jam_tutup_weekend"
+    );
+    await ensureColumn(
+      'store_settings',
+      'auto_close_kasir',
+      'ALTER TABLE store_settings ADD COLUMN auto_close_kasir BOOLEAN DEFAULT FALSE AFTER active_days'
+    );
+    await ensureColumn(
+      'store_settings',
+      'istirahat_sore',
+      'ALTER TABLE store_settings ADD COLUMN istirahat_sore BOOLEAN DEFAULT FALSE AFTER auto_close_kasir'
+    );
+    await pool.query(
+      "UPDATE store_settings SET active_days = '1,2,3,4,5,6,7' WHERE active_days IS NULL"
     );
 
     console.log('✅ Auto-migration database selesai (seluruh tabel & kolom sinkron).');
