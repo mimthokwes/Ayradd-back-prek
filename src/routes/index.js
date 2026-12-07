@@ -8,6 +8,7 @@ const stockRoutes = require('./stockRoutes');
 const cashierRoutes = require('./cashierRoutes');
 const settingsRoutes = require('./settingsRoutes');
 const analyticsRoutes = require('./analyticsRoutes');
+const drawerExpenseRoutes = require('./drawerExpenseRoutes');
 
 // Mount routes
 router.use('/auth', authRoutes);
@@ -17,6 +18,7 @@ router.use('/stocks', stockRoutes);
 router.use('/cashiers', cashierRoutes);
 router.use('/settings', settingsRoutes);
 router.use('/analytics', analyticsRoutes);
+router.use('/drawer-expenses', drawerExpenseRoutes);
 
 // Alias untuk kompatibilitas /api/... langsung dari frontend
 const authController = require('../modules/auth/authController');

@@ -204,3 +204,13 @@ CREATE TABLE IF NOT EXISTS otp_verifications (
     INDEX idx_email_type (email, type),
     INDEX idx_expires (expires_at)
 );
+
+-- 10. Tabel Drawer Expenses (Catatan Pengeluaran Laci / Petty Cash)
+CREATE TABLE IF NOT EXISTS drawer_expenses (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    description VARCHAR(255) NOT NULL,
+    amount DECIMAL(12, 2) NOT NULL,
+    cashier_name VARCHAR(100) NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_drawer_expenses_created_at (created_at)
+);

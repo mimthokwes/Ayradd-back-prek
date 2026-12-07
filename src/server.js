@@ -19,7 +19,8 @@ server.listen(PORT, async () => {
   console.log(`   - /api/transactions (Protected)`);
   console.log(`   - /api/stocks       (Protected)`);
   console.log(`   - /api/cashiers     (MariaDB kasir)`);
-  console.log(`   - /api/products     (Menu)`);
+  console.log(`   - /api/products        (Menu)`);
+  console.log(`   - /api/drawer-expenses (Pengeluaran Laci)`);
   console.log('====================================================');
 
   // Cek koneksi ke MariaDB (Laragon) & jalankan auto-migration ringan

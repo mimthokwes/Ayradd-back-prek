@@ -191,6 +191,17 @@ async function runAutoMigrations() {
       )
     `);
 
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS drawer_expenses (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        description VARCHAR(255) NOT NULL,
+        amount DECIMAL(12, 2) NOT NULL,
+        cashier_name VARCHAR(100) NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_drawer_expenses_created_at (created_at)
+      )
+    `);
+
     // 2. Pastikan kolom tambahan pada tabel lama tersedia tanpa menghapus data eksisting
     await ensureColumn(
       'transactions',
