@@ -101,6 +101,8 @@ async function getAllCashiers(req, res) {
 
       if (!isActive) {
         statusLive = 'Selesai Shift / Off';
+      } else if (statusLive === 'Selesai Shift / Off') {
+        statusLive = 'Standby / Rehat';
       }
 
       return {
@@ -177,7 +179,9 @@ async function createCashier(req, res) {
     const activeFlag = isActive !== undefined ? Boolean(isActive) : true;
     const initialStatus = !activeFlag
       ? 'Selesai Shift / Off'
-      : (statusLive || 'Standby / Rehat');
+      : statusLive && statusLive !== 'Selesai Shift / Off'
+        ? statusLive
+        : 'Standby / Rehat';
 
     const [result] = await pool.query(
       'INSERT INTO kasir (cashier_code, name, role_title, shift, passkey, passkey_version, status_live, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
@@ -240,12 +244,13 @@ async function toggleCashierStatus(req, res) {
     const newStatus = !current.is_active;
 
     let newStatusLive = req.body?.status_live;
-    if (!newStatusLive) {
-      if (!newStatus) {
-        newStatusLive = 'Selesai Shift / Off';
-      } else {
-        newStatusLive = current.status_live || 'Standby / Rehat';
-      }
+    if (!newStatus) {
+      newStatusLive = 'Selesai Shift / Off';
+    } else if (!newStatusLive || newStatusLive === 'Selesai Shift / Off') {
+      newStatusLive =
+        current.status_live === 'Aktif Melayani'
+          ? 'Aktif Melayani'
+          : 'Standby / Rehat';
     }
 
     await pool.query('UPDATE kasir SET is_active = ?, status_live = ? WHERE id = ?', [
@@ -344,10 +349,11 @@ async function updateCashier(req, res) {
       ? currentPasskeyVersion + 1
       : currentPasskeyVersion;
 
-    // Saat admin mengganti passkey, sesi aktif kasir di aplikasi POS harus berakhir
+    // Saat admin mengganti passkey, sesi aktif kasir di aplikasi POS harus berakhir;
+    // jika akun aktif, status tidak boleh bernilai 'Selesai Shift / Off'
     if (!updatedActive) {
       updatedStatus = 'Selesai Shift / Off';
-    } else if (passkeyChanged) {
+    } else if (passkeyChanged || updatedStatus === 'Selesai Shift / Off') {
       updatedStatus = 'Standby / Rehat';
     }
 
