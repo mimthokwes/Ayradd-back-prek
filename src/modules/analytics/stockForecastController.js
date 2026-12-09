@@ -336,6 +336,7 @@ async function ensureMarketTrendTable() {
  */
 function resolveStockKey(stockName) {
   const name = String(stockName || '').toLowerCase();
+  if (name.includes('telur')) return 'telur';
   if (name.includes('ayam')) return 'ayam';
   if (name.includes('minyak')) return 'minyak';
   if (name.includes('cabai hijau') || name.includes('rawit hijau')) return 'cabai_hijau';
@@ -344,7 +345,6 @@ function resolveStockKey(stockName) {
   if (name.includes('tepung')) return 'tepung';
   if (name.includes('mozzarella') || name.includes('keju')) return 'mozzarella';
   if (name.includes('tahu') || name.includes('tempe')) return 'tahu_tempe';
-  if (name.includes('telur')) return 'telur';
   if (name.includes('jamur')) return 'jamur';
   if (name.includes('teh') || name.includes('gula')) return 'teh_gula';
   if (name.includes('kemasan') || name.includes('box') || name.includes('cup')) return 'kemasan';
@@ -835,6 +835,24 @@ function computeForecastItems({
   dynamicMultipliersByName = null,
   targetSafeDays,
 }) {
+  // Agregasi per kelompok stockKey (kecuali 'other') untuk mencegah double-counting
+  // saat beberapa item stok memetakan ke kunci yang sama (misal "Ayam Dada" & "Ayam Paha" -> 'ayam').
+  const groupStatsByKey = {};
+  for (const row of stockRows) {
+    const key = resolveStockKey(row.name);
+    if (key === 'other') continue;
+    if (!groupStatsByKey[key]) {
+      groupStatsByKey[key] = {
+        count: 0,
+        totalStock: 0,
+        totalMinStock: 0,
+      };
+    }
+    groupStatsByKey[key].count += 1;
+    groupStatsByKey[key].totalStock += Math.max(0, Number(row.stock) || 0);
+    groupStatsByKey[key].totalMinStock += Math.max(0, Number(row.min_stock) || 0);
+  }
+
   const items = stockRows.map((s) => {
     const currentStock = Number(s.stock) || 0;
     const minStock = Number(s.min_stock) || 0;
@@ -842,16 +860,29 @@ function computeForecastItems({
     const lowerName = String(s.name || '').trim().toLowerCase();
     const stockKey = resolveStockKey(s.name);
 
+    const groupStats = stockKey !== 'other' ? groupStatsByKey[stockKey] : null;
+    let allocationRatio = 1;
+    if (groupStats && groupStats.count > 1) {
+      if (groupStats.totalStock > 0) {
+        allocationRatio = Math.max(0, currentStock) / groupStats.totalStock;
+      } else if (groupStats.totalMinStock > 0) {
+        allocationRatio = Math.max(0, minStock) / groupStats.totalMinStock;
+      } else {
+        allocationRatio = 1 / groupStats.count;
+      }
+    }
+
     const fallbackBaseline =
       BASELINE_DAILY_BURN[stockKey] !== undefined
-        ? BASELINE_DAILY_BURN[stockKey]
+        ? BASELINE_DAILY_BURN[stockKey] * allocationRatio
         : Math.max(round2(minStock / 3), 0.5);
 
-    const rawSalesDailyBurn = (usage7dByKey[stockKey] || 0) / 7;
+    const groupSalesDailyBurn = (usage7dByKey[stockKey] || 0) / 7;
+    const rawSalesDailyBurn = groupSalesDailyBurn * allocationRatio;
 
     let baseDailyBurn;
     let burnSource;
-    if (rawSalesDailyBurn <= 0) {
+    if (groupSalesDailyBurn <= 0) {
       baseDailyBurn = fallbackBaseline;
       burnSource = 'baseline_fallback';
     } else if (salesWeight >= 1) {

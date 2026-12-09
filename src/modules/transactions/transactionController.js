@@ -54,6 +54,37 @@ async function ensureTransactionColumns() {
 }
 
 /**
+ * Helper: Ambil waktu & prefix tanggal DDMMYY pada zona waktu WIB (Asia/Jakarta)
+ */
+function getWibTransactionDateTime(now = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Jakarta',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(now);
+
+  const map = {};
+  for (const part of parts) {
+    if (part.type !== 'literal') map[part.type] = part.value;
+  }
+
+  const hh = String(Number(map.hour) % 24).padStart(2, '0');
+  const min = map.minute;
+  const dd = map.day;
+  const mm = map.month;
+  const yy = String(map.year).slice(-2);
+
+  return {
+    time: `${hh}:${min}`,
+    datePrefix: `${dd}${mm}${yy}`,
+  };
+}
+
+/**
  * Normalisasi tipe pesanan ('dine_in' atau 'takeaway')
  */
 function normalizeOrderType(rawValue) {
@@ -125,13 +156,13 @@ const TRANSACTION_SELECT_SQL = `
          GROUP BY name
        ) p ON p.name = ti.product_name
        WHERE ti.transaction_id = t.id),
-      'Ayam Geprek Bakar + Es Teh'
+      ''
     ) as itemsSummary,
     COALESCE(
       (SELECT SUM(ti.quantity)
        FROM transaction_items ti
        WHERE ti.transaction_id = t.id),
-      1
+      0
     ) as totalItems,
     COALESCE(
       (SELECT JSON_ARRAYAGG(
@@ -349,112 +380,143 @@ async function createTransaction(req, res) {
           : Math.max(0, finalCashReceived - totalAmount);
     }
 
-    const now = new Date();
-    const time = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const { time, datePrefix } = getWibTransactionDateTime(new Date());
     const cashierName = body.cashier || (req.user ? req.user.name : 'Kasir Prek Dua Dara');
 
-    // Format kode transaksi harian: TRX-DDMMYY-001 (contoh: TRX-191126-001)
-    // Otomatis reset mulai dari 001 setiap kali berganti tanggal (DDMMYY)
-    const dd = String(now.getDate()).padStart(2, '0');
-    const mm = String(now.getMonth() + 1).padStart(2, '0');
-    const yy = String(now.getFullYear()).slice(-2);
-    const datePrefix = `${dd}${mm}${yy}`;
+    // Simpan transaksi + item secara atomik dengan retry otomatis (maks. 3x) bila terjadi bentrok trx_code
+    const MAX_TRX_RETRY = 3;
+    let transactionId = null;
+    let trxCode = null;
+    let savedItems = [];
 
-    const [latestRows] = await pool.query(
-      'SELECT trx_code FROM transactions WHERE trx_code LIKE ? ORDER BY id DESC LIMIT 1',
-      [`TRX-${datePrefix}-%`]
-    );
+    for (let attempt = 1; attempt <= MAX_TRX_RETRY; attempt++) {
+      let connection;
+      try {
+        connection = await pool.getConnection();
+        await connection.beginTransaction();
 
-    let nextDailySeq = 1;
-    if (latestRows.length > 0) {
-      const match = latestRows[0].trx_code.match(/-(\d+)$/);
-      if (match) {
-        nextDailySeq = parseInt(match[1], 10) + 1;
-      }
-    }
+        // Format kode transaksi harian WIB: TRX-DDMMYY-001 (reset otomatis saat ganti tanggal WIB)
+        const [latestRows] = await connection.query(
+          'SELECT trx_code FROM transactions WHERE trx_code LIKE ? ORDER BY id DESC LIMIT 1 FOR UPDATE',
+          [`TRX-${datePrefix}-%`]
+        );
 
-    const trxCode = `TRX-${datePrefix}-${String(nextDailySeq).padStart(3, '0')}`;
-
-    // Simpan ke tabel transactions
-    const [result] = await pool.query(
-      `INSERT INTO transactions (
-        trx_code, time, cashier, order_type, subtotal, packaging_fee, rounding_amount,
-        total, cash_received, change_amount, payment_method, notes, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        trxCode,
-        time,
-        cashierName,
-        orderType,
-        subtotal,
-        packagingFee,
-        roundingAmount,
-        totalAmount,
-        finalCashReceived,
-        finalChangeAmount,
-        cleanPaymentMethod,
-        notes,
-        'Selesai',
-      ]
-    );
-
-    const transactionId = result.insertId;
-
-    // Jika ada rincian item, simpan ke tabel transaction_items
-    const savedItems = [];
-    if (Array.isArray(items) && items.length > 0) {
-      for (const item of items) {
-        let itemName = item.name || item.product_name || 'Menu';
-        let itemPrice = Number(item.price) || 0;
-        let itemCategory = item.category || 'Paket Menu';
-        let resolvedProductId = item.productId || item.product_id || item.id || null;
-
-        if (resolvedProductId) {
-          const [prodRows] = await pool.query(
-            'SELECT id, name, price, category FROM products WHERE id = ? LIMIT 1',
-            [resolvedProductId]
-          );
-          if (prodRows.length > 0) {
-            if (!item.name && !item.product_name) {
-              itemName = prodRows[0].name;
-            }
-            if (!itemPrice) {
-              itemPrice = Number(prodRows[0].price) || 0;
-            }
-            itemCategory = prodRows[0].category || itemCategory;
-            resolvedProductId = prodRows[0].id;
+        let nextDailySeq = 1;
+        if (latestRows.length > 0) {
+          const match = latestRows[0].trx_code.match(/-(\d+)$/);
+          if (match) {
+            nextDailySeq = parseInt(match[1], 10) + 1;
           }
         }
 
-        const rawSambal = item.sambal !== undefined ? item.sambal : body.sambal;
-        const itemSambal =
-          typeof rawSambal === 'string' && rawSambal.trim() !== ''
-            ? rawSambal.trim().slice(0, 50)
-            : null;
-        const itemQuantity = Number(item.quantity) || 1;
-        const itemSubtotal = Number(item.subtotal) || itemPrice * itemQuantity;
+        trxCode = `TRX-${datePrefix}-${String(nextDailySeq).padStart(3, '0')}`;
 
-        await pool.query(
-          'INSERT INTO transaction_items (transaction_id, product_name, sambal, price, quantity, subtotal) VALUES (?, ?, ?, ?, ?, ?)',
+        // Simpan ke tabel transactions
+        const [result] = await connection.query(
+          `INSERT INTO transactions (
+            trx_code, time, cashier, order_type, subtotal, packaging_fee, rounding_amount,
+            total, cash_received, change_amount, payment_method, notes, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
-            transactionId,
-            itemName,
-            itemSambal,
-            itemPrice,
-            itemQuantity,
-            itemSubtotal,
+            trxCode,
+            time,
+            cashierName,
+            orderType,
+            subtotal,
+            packagingFee,
+            roundingAmount,
+            totalAmount,
+            finalCashReceived,
+            finalChangeAmount,
+            cleanPaymentMethod,
+            notes,
+            'Selesai',
           ]
         );
 
-        savedItems.push({
-          productId: resolvedProductId,
-          name: itemName,
-          category: itemCategory,
-          sambal: itemSambal,
-          price: itemPrice,
-          quantity: itemQuantity,
-          subtotal: itemSubtotal,
-        });
+        transactionId = result.insertId;
+
+        // Jika ada rincian item, simpan ke tabel transaction_items dalam transaksi DB yang sama
+        const attemptItems = [];
+        if (Array.isArray(items) && items.length > 0) {
+          for (const item of items) {
+            let itemName = item.name || item.product_name || 'Menu';
+            let itemPrice = Number(item.price) || 0;
+            let itemCategory = item.category || 'Paket Menu';
+            let resolvedProductId = item.productId || item.product_id || item.id || null;
+
+            if (resolvedProductId) {
+              const [prodRows] = await connection.query(
+                'SELECT id, name, price, category FROM products WHERE id = ? LIMIT 1',
+                [resolvedProductId]
+              );
+              if (prodRows.length > 0) {
+                if (!item.name && !item.product_name) {
+                  itemName = prodRows[0].name;
+                }
+                if (!itemPrice) {
+                  itemPrice = Number(prodRows[0].price) || 0;
+                }
+                itemCategory = prodRows[0].category || itemCategory;
+                resolvedProductId = prodRows[0].id;
+              }
+            }
+
+            const rawSambal = item.sambal !== undefined ? item.sambal : body.sambal;
+            const itemSambal =
+              typeof rawSambal === 'string' && rawSambal.trim() !== ''
+                ? rawSambal.trim().slice(0, 50)
+                : null;
+            const itemQuantity = Number(item.quantity) || 1;
+            const itemSubtotal = Number(item.subtotal) || itemPrice * itemQuantity;
+
+            await connection.query(
+              'INSERT INTO transaction_items (transaction_id, product_name, sambal, price, quantity, subtotal) VALUES (?, ?, ?, ?, ?, ?)',
+              [
+                transactionId,
+                itemName,
+                itemSambal,
+                itemPrice,
+                itemQuantity,
+                itemSubtotal,
+              ]
+            );
+
+            attemptItems.push({
+              productId: resolvedProductId,
+              name: itemName,
+              category: itemCategory,
+              sambal: itemSambal,
+              price: itemPrice,
+              quantity: itemQuantity,
+              subtotal: itemSubtotal,
+            });
+          }
+        }
+
+        await connection.commit();
+        connection.release();
+        connection = null;
+        savedItems = attemptItems;
+        break;
+      } catch (txError) {
+        if (connection) {
+          try {
+            await connection.rollback();
+          } catch (_) {}
+          connection.release();
+          connection = null;
+        }
+
+        const isDuplicateTrxCode =
+          (txError?.code === 'ER_DUP_ENTRY' || txError?.errno === 1062) &&
+          String(txError?.message || '').includes('trx_code');
+
+        if (isDuplicateTrxCode && attempt < MAX_TRX_RETRY) {
+          continue;
+        }
+
+        throw txError;
       }
     }
 

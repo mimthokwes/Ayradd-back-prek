@@ -416,17 +416,12 @@ async function loginCashier(req, res) {
 
     const clean = String(identifier).trim().toLowerCase();
 
-    // Cari kasir yang sesuai
+    // Cari kasir yang sesuai secara persis (nama atau kode kasir)
     const [rows] = await pool.query('SELECT * FROM kasir WHERE is_active = 1');
     const matched = rows.find((c) => {
-      const cName = c.name.toLowerCase();
-      const cCode = c.cashier_code.toLowerCase();
-      return (
-        cName === clean ||
-        cCode === clean ||
-        cName.includes(clean) ||
-        clean.includes(cName)
-      );
+      const cName = String(c.name || '').trim().toLowerCase();
+      const cCode = String(c.cashier_code || '').trim().toLowerCase();
+      return cName === clean || cCode === clean;
     });
 
     if (!matched) {
@@ -494,14 +489,9 @@ async function logoutCashier(req, res) {
       const clean = String(identifier).trim().toLowerCase();
       const [rows] = await pool.query('SELECT * FROM kasir WHERE is_active = 1');
       const matched = rows.find((c) => {
-        const cName = c.name.toLowerCase();
-        const cCode = c.cashier_code.toLowerCase();
-        return (
-          cName === clean ||
-          cCode === clean ||
-          cName.includes(clean) ||
-          clean.includes(cName)
-        );
+        const cName = String(c.name || '').trim().toLowerCase();
+        const cCode = String(c.cashier_code || '').trim().toLowerCase();
+        return cName === clean || cCode === clean;
       });
 
       if (matched) {

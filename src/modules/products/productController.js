@@ -167,6 +167,19 @@ async function createProduct(req, res) {
     const cleanName = String(name).trim();
     const cleanDescription = description !== undefined && description !== null ? String(description).trim() : '';
     const cleanCategory = String(rawCategory).trim();
+
+    // Cegah duplikasi nama produk (case-insensitive)
+    const [duplicateRows] = await pool.query(
+      'SELECT id FROM products WHERE LOWER(TRIM(name)) = LOWER(?) LIMIT 1',
+      [cleanName]
+    );
+    if (duplicateRows.length > 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Nama menu "${cleanName}" sudah digunakan oleh produk lain!`,
+      });
+    }
+
     const cleanImage = await processMenuImage(image);
 
     if (!cleanImage) {
@@ -237,16 +250,6 @@ async function updateProduct(req, res) {
         ? Number(price)
         : Number(current.price);
     const updatedCategory = rawCategory !== undefined ? String(rawCategory).trim() : current.category;
-    let updatedImage = current.image || '';
-    if (image !== undefined && image !== null) {
-      const processed = await processMenuImage(image);
-      // Jika upload foto baru dan foto lama tersimpan di server, hapus foto lama
-      if (processed !== current.image && current.image && current.image.startsWith('/uploads/products/')) {
-        removeUploadedImageFile(current.image);
-      }
-      updatedImage = processed;
-    }
-
     if (!updatedName || !updatedCategory) {
       return res.status(400).json({
         success: false,
@@ -259,6 +262,28 @@ async function updateProduct(req, res) {
         success: false,
         message: 'Harga produk harus berupa angka yang valid!',
       });
+    }
+
+    // Cegah duplikasi nama dengan produk lain (case-insensitive)
+    const [duplicateRows] = await pool.query(
+      'SELECT id FROM products WHERE LOWER(TRIM(name)) = LOWER(?) AND id != ? LIMIT 1',
+      [updatedName, current.id]
+    );
+    if (duplicateRows.length > 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Nama menu "${updatedName}" sudah digunakan oleh produk lain!`,
+      });
+    }
+
+    let updatedImage = current.image || '';
+    if (image !== undefined && image !== null) {
+      const processed = await processMenuImage(image);
+      // Jika upload foto baru dan foto lama tersimpan di server, hapus foto lama
+      if (processed !== current.image && current.image && current.image.startsWith('/uploads/products/')) {
+        removeUploadedImageFile(current.image);
+      }
+      updatedImage = processed;
     }
 
     const parsedSortOrder =

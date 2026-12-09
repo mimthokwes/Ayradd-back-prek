@@ -564,8 +564,8 @@ async function forgotPasswordRequest(req, res) {
       });
     }
 
-    // Generate kode OTP 6 digit
-    const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
+    // Generate kode OTP 6 digit kriptografis
+    const otpCode = crypto.randomInt(100000, 999999).toString();
 
     // Simpan ke database dengan waktu berlaku 5 menit
     await pool.query(
@@ -583,7 +583,7 @@ async function forgotPasswordRequest(req, res) {
       data: {
         email: cleanEmail,
         simulated: mailResult.simulated,
-        devOtp: mailResult.otpForDev,
+        ...(process.env.NODE_ENV === 'development' ? { devOtp: mailResult.otpForDev } : {}),
       },
     });
   } catch (error) {
@@ -763,8 +763,8 @@ async function emailOtpRequest(req, res) {
       });
     }
 
-    // Generate 6 digit angka
-    const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
+    // Generate 6 digit angka kriptografis
+    const otpCode = crypto.randomInt(100000, 999999).toString();
 
     // Simpan ke database
     await pool.query(
@@ -782,7 +782,7 @@ async function emailOtpRequest(req, res) {
       data: {
         email: cleanEmail,
         simulated: mailResult.simulated,
-        devOtp: mailResult.otpForDev,
+        ...(process.env.NODE_ENV === 'development' ? { devOtp: mailResult.otpForDev } : {}),
       },
     });
   } catch (error) {

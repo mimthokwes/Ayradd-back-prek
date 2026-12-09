@@ -1,6 +1,8 @@
 const { pool } = require('../../config/db');
 
 const DEFAULT_ACTIVE_DAYS = [1, 2, 3, 4, 5, 6, 7]; // 1=Senin .. 7=Minggu
+const AFTERNOON_BREAK_START = '14:30';
+const AFTERNOON_BREAK_END = '17:00';
 const DAY_NAME_TO_ISO = {
   '1': 1, sen: 1, senin: 1, mon: 1, monday: 1,
   '2': 2, sel: 2, selasa: 2, tue: 2, tuesday: 2,
@@ -163,9 +165,25 @@ function evaluateOperationalStatus(row = {}, now = new Date()) {
     isWithinTimeRange = wib.totalMinutes >= openMinutes || wib.totalMinutes < closeMinutes;
   }
 
-  const isWithinHours = Boolean(isTodayActive && isWithinTimeRange);
+  const istirahatSore = Boolean(row.istirahat_sore);
+  const breakStartMinutes = timeHHMMToMinutes(AFTERNOON_BREAK_START);
+  const breakEndMinutes = timeHHMMToMinutes(AFTERNOON_BREAK_END);
+  const isInAfternoonBreakWindow =
+    wib.totalMinutes >= breakStartMinutes && wib.totalMinutes < breakEndMinutes;
+  const isAfternoonBreak = Boolean(
+    istirahatSore && isTodayActive && isWithinTimeRange && isInAfternoonBreakWindow
+  );
+
+  const isWithinHours = Boolean(isTodayActive && isWithinTimeRange && !isAfternoonBreak);
   const autoCloseCashier = Boolean(row.auto_close_kasir);
   const isCashierLocked = Boolean(autoCloseCashier && !isWithinHours);
+  const operationalStatus = !isTodayActive
+    ? 'closed_day_off'
+    : isAfternoonBreak
+      ? 'afternoon_break'
+      : isWithinTimeRange
+        ? 'open'
+        : 'closed';
 
   return {
     timezone: wib.timezone,
@@ -189,11 +207,17 @@ function evaluateOperationalStatus(row = {}, now = new Date()) {
     jam_tutup_weekend: row.jam_tutup_weekend || `${weekendClose} WIB`,
     auto_close_cashier: autoCloseCashier,
     auto_close_kasir: autoCloseCashier,
-    istirahat_sore: Boolean(row.istirahat_sore),
+    istirahat_sore: istirahatSore,
+    is_afternoon_break: isAfternoonBreak,
+    afternoon_break_start: AFTERNOON_BREAK_START,
+    afternoon_break_end: AFTERNOON_BREAK_END,
+    operational_status: operationalStatus,
     is_within_hours: isWithinHours,
     is_cashier_locked: isCashierLocked,
     lock_message: isCashierLocked
-      ? 'Kasir terkunci otomatis karena toko sudah tutup.'
+      ? isAfternoonBreak
+        ? `Kasir terkunci otomatis karena toko sedang istirahat sore (${AFTERNOON_BREAK_START} - ${AFTERNOON_BREAK_END} WIB).`
+        : 'Kasir terkunci otomatis karena toko sudah tutup.'
       : null,
   };
 }
@@ -300,6 +324,8 @@ function formatSettings(row, now = new Date()) {
     close_time: operational.close_time,
     active_days: operational.active_days,
     auto_close_cashier: operational.auto_close_cashier,
+    is_afternoon_break: operational.is_afternoon_break,
+    operational_status: operational.operational_status,
     is_within_hours: operational.is_within_hours,
     is_cashier_locked: operational.is_cashier_locked,
     operational,
@@ -436,6 +462,24 @@ async function updateSettings(req, res) {
         ? parseActiveDays(rawActiveDays, []).join(',')
         : null;
 
+    // Validasi pajak_persen harus berupa angka valid (0 - 100) jika dikirim
+    let normalizedPajakPersen = null;
+    const rawPajak = body.pajakPersen !== undefined ? body.pajakPersen : body.pajak_persen;
+    if (rawPajak !== undefined) {
+      if (rawPajak === null || String(rawPajak).trim() === '') {
+        normalizedPajakPersen = '0';
+      } else {
+        const numericPajak = Number(String(rawPajak).trim().replace(',', '.'));
+        if (!Number.isFinite(numericPajak) || numericPajak < 0 || numericPajak > 100) {
+          return res.status(400).json({
+            success: false,
+            message: 'Persentase pajak (pajak_persen) harus berupa angka valid antara 0 hingga 100!',
+          });
+        }
+        normalizedPajakPersen = String(numericPajak);
+      }
+    }
+
     const updateQuery = `
       UPDATE store_settings SET
         nama_warung = COALESCE(?, nama_warung),
@@ -482,12 +526,7 @@ async function updateSettings(req, res) {
       normalizedActiveDays,
       parseOptionalBoolean(rawAutoClose),
       parseOptionalBoolean(rawIstirahatSore),
-      (() => {
-        const rawPajak = body.pajakPersen !== undefined ? body.pajakPersen : body.pajak_persen;
-        if (rawPajak === undefined) return null;
-        if (rawPajak === null || String(rawPajak).trim() === '') return '0';
-        return String(rawPajak).trim();
-      })(),
+      normalizedPajakPersen,
       (() => {
         const rawTipe = body.pajakTipe !== undefined ? body.pajakTipe : body.pajak_tipe;
         if (rawTipe === undefined) return null;
